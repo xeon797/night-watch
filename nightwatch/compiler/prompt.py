@@ -27,7 +27,7 @@ from nightwatch.rules.keywords import (
 )
 
 #: Bump on any change to the prompt text (part of the cache key, D16).
-PROMPT_VERSION = "p3-v1"
+PROMPT_VERSION = "p3-v2"
 
 _OUTGOING_PHRASE = (
     "outgoing payments (transfers, MFS cash-outs, card payments or bill payments)"
@@ -337,12 +337,23 @@ Evaluation semantics you must respect when you choose values:
   right.
 - `in` and `not_in` take a list. Elements of different types are never equal.
 - `contains_any` takes a list of strings; the fact must be a string; matching
-  ignores case.
+  applies Unicode NFC normalization and lowercase to BOTH the fact and each
+  list element before substring checks, regardless of phrasing.
 - `is_missing` is true exactly when the fact is missing or null.
 - For EVERY operator except `is_missing`, a missing, null or wrong-typed fact
   makes the leaf FALSE - including `neq` and `not_in`. `not` flips that.
 - An empty `all` is true. An empty `any` is false.
+- For an empty `in` list the result is false; an empty `not_in` list is true
+  only when the fact is present and correctly typed. An empty `contains_any`
+  list is false.
 - The condition tree may be nested at most 5 levels deep.
+- Preserve every nested group exactly: `not` wraps the entire group it covers;
+  never flatten an `any` inside an `all` or vice versa.
+- A phrase naming the "number 1" means integer 1; the string `"7000"` means a
+  string, even when the fact normally contains a number. Booleans are never
+  numbers. Never coerce values to fit a fact.
+- A fact or feature window absent from the keyword table becomes
+  `unknown.<snake_case_slug>`; do not choose a nearby feature or window.
 """
 
 
