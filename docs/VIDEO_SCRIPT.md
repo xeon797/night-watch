@@ -1,39 +1,13 @@
-# Night Watch — 90-second walkthrough
+# 🎬 Night Watch — 90-second walkthrough
 
-**[0:00–0:12 | Show the service diagram]**
+*Presenter cue: keep the pace brisk; each segment is about 15–18 seconds.*
 
-Night Watch is a single-worker FastAPI service for event-driven transaction
-decisions. Each session has isolated state, and a sequence-aware processor
-feeds events to the rule engine and ledger.
+| Time | Visual | Voice-over |
+|---|---|---|
+| **0:00–0:12** | **🌙 Open:** title, then the service diagram | Night Watch is a single-worker FastAPI service for real-time transaction decisions. Each night has isolated state, and a sequence-aware processor connects the rule engine to a money-safe ledger. |
+| **0:12–0:30** | **↕️ Reordering:** animate an event arriving before its predecessor; show the same request twice | Events can arrive out of order, so we buffer by sequence and bound the wait for gaps. An identical duplicate gets the original response; a changed payload is rejected. Accepted events and given-up markers enter a JSONL write-ahead log, allowing recovery without an external model call. |
+| **0:30–0:48** | **💳 Ledger:** balance, hold, and freeze indicators | The ledger tracks available balances, analyst holds, hourly capacity, and frozen accounts. Verdicts resolve eligible holds, and declined transactions still feed later history-based rules. |
+| **0:48–1:06** | **🧠 Compiler:** reveal cache → Gemini → fallback → placeholder | Desk language becomes a rule AST through a hybrid compiler. Verified cache comes first, then Gemini within a strict time budget, then deterministic parsing or a safe never-match placeholder. Independent verifiers check candidates against the published rule language. |
+| **1:06–1:30** | **🧪 Evidence:** golden nights, oracle diff, chaos and latency panels | We test against hand-derived Night 0 and Night 1 outcomes, then compare full responses with an independent oracle across hundreds of generated nights. Chaos tests add reordering, duplicates, dropped events, and concurrent sessions. The result is a fast, recoverable service checked against the specification—not just against itself. |
 
-**[0:12–0:30 | Show an out-of-order event wave]**
-
-Events can arrive out of order. We buffer them by sequence, process them in
-order, and bound the wait for missing events. A repeated sequence with the same
-payload returns the original response; a changed payload is rejected. Accepted
-events and given-up sequence markers also go to a JSONL write-ahead log, so a
-restart can rebuild the session without calling an external model.
-
-**[0:30–0:48 | Show balance, hold, and freeze state]**
-
-Every transaction passes through a ledger that tracks available balances,
-analyst holds, hourly hold capacity, and frozen accounts. Verdicts resolve
-eligible holds, while declined events remain in history for later rules. These
-checks keep the money state consistent as the event stream advances.
-
-**[0:48–1:06 | Show compiler chain and verifier]**
-
-Rules start as desk language. In auto mode, compilation checks verified cache
-entries, then uses Gemini within a strict time budget, followed by deterministic
-pattern parsing or a safe never-match placeholder. Independent verifiers check
-the candidate against the published rule language before it can affect a
-decision.
-
-**[1:06–1:30 | Show test results and finish on the dashboard]**
-
-We validate behavior with hand-derived Night 0 and Night 1 goldens, plus an
-independent oracle that compares full responses across hundreds of generated
-nights. Chaos tests add reordered requests, duplicates, dropped events, and
-concurrent sessions; load tests measure latency and ledger invariants. The
-result is a fast, recoverable decision service whose behavior is checked
-against the specification—not just against itself.
+**Closing frame:** `Night Watch · RUET CSE Fest 2K27`
