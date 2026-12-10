@@ -17,8 +17,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+from nightwatch.app import app
 from nightwatch.compiler.gemini import GeminiResult
 from nightwatch.compiler.gemini_compiler import GeminiCompiler
 from nightwatch.session import SessionStore
@@ -235,8 +237,6 @@ async def test_rules_update_behind_a_gap_with_a_slow_compile_answers_in_time(
     client = ScriptedGemini(delay_s=3.9)
     compiler = _compiler(client, tmp_path)
 
-    store = SessionStore()
-    store.sessions.clear()
     restore = _install(compiler)
     try:
         events = _night0_events()
@@ -244,33 +244,64 @@ async def test_rules_update_behind_a_gap_with_a_slow_compile_answers_in_time(
         # Prime the cache with the SESSION_START rule so only the
         # RULES_UPDATE compile is slow.
         start = dict(events[0])
-        start["session_id"] = "S-TIMING"
-        await store.submit(start)
+        sid = f"S-TIMING-{time.time_ns()}"
+        start["session_id"] = sid
 
         transfer = dict(events[5])
-        transfer["session_id"] = "S-TIMING"
+        transfer["session_id"] = sid
         update = dict(events[4])
-        update["session_id"] = "S-TIMING"
+        update["session_id"] = sid
 
         started = time.monotonic()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as api:
+            start_response = await api.post("/decide", json=start, timeout=8.0)
+            assert start_response.status_code == 200, start_response.json()
 
-        async def send_transfer() -> None:
-            status, body = await store.submit(transfer)
-            assert status == 200, body
-            assert body["decision"] in ("HOLD", "APPROVE", "DECLINE")
+            async def send_transfer() -> None:
+                response = await api.post("/decide", json=transfer, timeout=8.0)
+                assert response.status_code == 200, response.json()
+                assert response.json()["decision"] in ("HOLD", "APPROVE", "DECLINE")
 
-        async def send_update() -> None:
-            # Arrive inside the 1.5 s gap window (gap_timeout_ms = 1500).
-            await asyncio.sleep(0.4)
-            status, body = await store.submit(update)
-            assert status == 200, body
+            async def send_update() -> None:
+                # Arrive inside the 1.5 s gap window (gap_timeout_ms = 1500).
+                await asyncio.sleep(0.4)
+                response = await api.post("/decide", json=update, timeout=8.0)
+                assert response.status_code == 200, response.json()
 
-        await asyncio.gather(send_transfer(), send_update())
-        elapsed = time.monotonic() - started
+            await asyncio.gather(send_transfer(), send_update())
+            elapsed = time.monotonic() - started
     finally:
         restore()
 
     assert elapsed < 8.0, f"the whole exchange took {elapsed:.2f}s (budget 8 s)"
+
+
+@pytest.mark.anyio
+async def test_session_start_4_5_second_compile_through_asgi_stays_under_http_budget(
+    tmp_path: Path,
+) -> None:
+    compiler = _compiler(ScriptedGemini(delay_s=4.5), tmp_path)
+    restore = _install(compiler)
+    event = dict(_night0_events()[0])
+    event["session_id"] = f"S-START-BUDGET-{time.time_ns()}"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as api:
+            started = time.monotonic()
+            response = await api.post("/decide", json=event, timeout=8.0)
+            elapsed = time.monotonic() - started
+        assert response.status_code == 200, response.json()
+        assert response.json()["decision"] == "ACK"
+        assert elapsed < 8.0, f"SESSION_START took {elapsed:.2f}s (budget 8 s)"
+        assert compiler.stats.pattern_fallbacks == 1
+        assert compiler.stats.late_patches == 0
+    finally:
+        restore()
 
 
 @pytest.mark.anyio

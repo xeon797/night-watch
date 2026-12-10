@@ -23,6 +23,7 @@ import random
 from pathlib import Path
 from typing import Any
 
+from nightwatch.compiler.loader import MAX_NESTING_DEPTH
 from nightwatch.rules.keywords import (
     EVENT_FIELDS,
     FACT_TYPES,
@@ -239,7 +240,7 @@ def _random_leaf(rng: random.Random) -> dict[str, Any]:
 
 
 def _random_condition(rng: random.Random, depth: int = 1) -> dict[str, Any]:
-    """A random condition tree, nested at most 4 levels."""
+    """Build a random condition within the published loader depth limit."""
     if depth >= 4 or rng.random() < 0.45:
         return _random_leaf(rng)
     kind = rng.choice(["all", "any"])
@@ -247,7 +248,20 @@ def _random_condition(rng: random.Random, depth: int = 1) -> dict[str, Any]:
     children = [_random_condition(rng, depth + 1) for _ in range(size)]
     if rng.random() < 0.22:
         children = [{"not": rng.choice(children)}]
-    return {kind: children}
+    condition = {kind: children}
+    if depth + _condition_depth(condition) - 1 > MAX_NESTING_DEPTH:
+        return _random_leaf(rng)
+    return condition
+
+
+def _condition_depth(node: dict[str, Any]) -> int:
+    """Return structural condition depth, counting groups and `not` wrappers."""
+    if "fact" in node and "op" in node:
+        return 1
+    if "not" in node:
+        return 1 + _condition_depth(node["not"])
+    children = node.get("all", node.get("any", []))
+    return 1 + max((_condition_depth(child) for child in children), default=0)
 
 
 _DECISIONS = ["APPROVE", "HOLD", "DECLINE"]

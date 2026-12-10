@@ -234,6 +234,7 @@ def test_extract_numbers_ignores_identifiers() -> None:
     assert extract_numbers("the amount is 50000 Taka in 10 minutes") == [50000, 10]
     assert extract_numbers("f.out_count_10m") == []
     assert extract_numbers('the memo is exactly "7000"') == []
+    assert extract_numbers("aged 18-25, the amount is 50000.") == [50000]
 
 
 def test_extract_numbers_negative() -> None:

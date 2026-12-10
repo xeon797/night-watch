@@ -80,6 +80,37 @@ def _facts_of(rule: dict[str, Any]) -> list[str]:
     return out
 
 
+def run_offline_replay(fixtures_path: Path) -> int:
+    """Verify recorded model candidates without making provider calls."""
+    if not fixtures_path.is_file():
+        print(f"SKIP: no recorded offline fixtures at {fixtures_path}")
+        return 0
+
+    total = 0
+    failed = 0
+    with fixtures_path.open("r", encoding="utf-8") as fh:
+        for line_number, line in enumerate(fh, start=1):
+            if not line.strip():
+                continue
+            fixture = json.loads(line)
+            if not isinstance(fixture, dict):
+                raise TypeError(f"{fixtures_path}:{line_number}: expected a JSON object")
+            text = fixture.get("text")
+            candidate = fixture.get("candidate", fixture.get("ast"))
+            if not isinstance(text, str) or not isinstance(candidate, dict):
+                raise TypeError(
+                    f"{fixtures_path}:{line_number}: each record needs text and candidate/ast"
+                )
+            total += 1
+            report = verify(text, candidate)
+            if report.errors:
+                failed += 1
+                print(f"FAIL line={line_number}: {'; '.join(report.errors)}")
+
+    print(f"offline replay: {total - failed}/{total} candidates verified; errors={failed}")
+    return int(failed > 0)
+
+
 async def compile_one(compiler: GeminiCompiler, item: dict[str, Any]) -> dict[str, Any]:
     """Compile one gold item and return its outcome plus diagnostics."""
     expected = item["expected_ast"]
@@ -266,7 +297,16 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=4, help="parallel compiles")
     parser.add_argument("--threshold", type=float, default=95.0, help="exact-match threshold")
     parser.add_argument("--json-out", type=str, default=None, help="write a JSON report here")
+    parser.add_argument(
+        "--offline-replay",
+        nargs="?",
+        const="tests/data/compiler_fixtures.jsonl",
+        metavar="JSONL",
+        help="verify recorded text/candidate JSONL fixtures without network calls",
+    )
     args = parser.parse_args()
+    if args.offline_replay is not None:
+        return run_offline_replay(Path(args.offline_replay))
     return asyncio.run(run(args))
 
 

@@ -22,6 +22,7 @@ from nightwatch.compiler.loader import MAX_NESTING_DEPTH, VALID_OPS
 from nightwatch.rules.keywords import (
     DECISION_WORDS,
     FACT_TYPES,
+    FEATURE_SPECS,
     KEYWORD_SET,
     REASON_CODES,
 )
@@ -179,7 +180,7 @@ def parse_outcome(text: str) -> OutcomeParse:
 
 #: Standalone integers in prose, with an optional leading minus. A number that
 #: is part of a word (e.g. "f.out_count_10m", "18-25") is not a prose number.
-_NUMBER_RE = re.compile(r"(?<![\w.])-?\d+(?![\w.])")
+_NUMBER_RE = re.compile(r"(?<![\w.])(?<!\d-)-?\d+(?!\w|\.\d|-\d)")
 
 #: Any integer run inside an identifier (used for feature names).
 _EMBEDDED_NUMBER_RE = re.compile(r"-?\d+")
@@ -244,7 +245,16 @@ def check_numbers(text: str, ast: Any) -> list[str]:
     "10 minutes" -> f.out_count_10m), so feature names in the AST count as
     uses of every number they embed.
     """
-    numbers = extract_numbers(text)
+    unquoted = _QUOTED_RE.sub("", _normalize_apostrophes(text))
+    # RL §1.7: numeric enum labels and fixed feature thresholds describe facts,
+    # rather than independent numeric conditions.
+    unquoted = re.sub(r"\baged\s+\d+\s+(?:to\s+\d+|or\s+more)\b", "", unquoted, flags=re.IGNORECASE)
+    numbers: list[int] = []
+    for match in _NUMBER_RE.finditer(unquoted):
+        try:
+            numbers.append(int(match.group(0)))
+        except ValueError:  # pragma: no cover - regex guarantees digits
+            continue
     if not numbers:
         return []
 
@@ -255,12 +265,104 @@ def check_numbers(text: str, ast: Any) -> list[str]:
     # Numbers embedded in chosen feature names (f.out_count_10m -> 10).
     for fact in _ast_facts(ast):
         used |= _embedded_numbers(fact)
+        feature = FEATURE_SPECS.get(fact)
+        predicate = feature.get("filter") if feature else None
+        if (
+            isinstance(predicate, tuple)
+            and len(predicate) == 3
+            and isinstance(predicate[2], int)
+            and not isinstance(predicate[2], bool)
+        ):
+            used.add(predicate[2])
 
     errors: list[str] = []
     for n in dict.fromkeys(numbers):
         if n not in used:
             errors.append(
                 f"the number {n} appears in the text but no leaf value or feature name uses it"
+            )
+    return errors
+
+
+def check_condition_language(text: str, ast: Any) -> list[str]:
+    """Check that spoken operator and group markers agree with the AST (RL §1.3, §1.7)."""
+    counts: dict[str, int] = {}
+    groups = {"all2": 0, "any2": 0, "any3": 0, "not": 0, "empty_all": 0, "empty_any": 0}
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if "fact" in node and "op" in node:
+            op = node.get("op")
+            if isinstance(op, str):
+                counts[op] = counts.get(op, 0) + 1
+            return
+        if "not" in node:
+            groups["not"] += 1
+            walk(node["not"])
+            return
+        for key in ("all", "any"):
+            children = node.get(key)
+            if not isinstance(children, list):
+                continue
+            if not children:
+                groups["empty_all" if key == "all" else "empty_any"] += 1
+            elif len(children) >= 2:
+                if key == "all":
+                    groups["all2"] += 1
+                elif len(children) == 2:
+                    groups["any2"] += 1
+                else:
+                    groups["any3"] += 1
+            for child in children:
+                walk(child)
+            return
+
+    walk(ast.get("when") if isinstance(ast, dict) else ast)
+    spoken = _QUOTED_RE.sub("", _normalize_apostrophes(text)).casefold()
+    spoken = re.sub(r"\baged\s+\d+\s+(?:to\s+\d+|or\s+more)\b", "", spoken)
+    facts = set(_ast_facts(ast))
+    if "f.dev_big_60m" in facts:
+        spoken = re.sub(r"\bat least 10000 taka\b", "", spoken)
+    if "f.small_card_10m" in facts:
+        spoken = re.sub(r"\bat most 100 taka\b", "", spoken)
+    markers = {
+        "neq": r"\bis not equal to\b",
+        "gt": r"(?<!no )\bmore than\s+-?\d+\b",
+        "gte": (
+            r"(?:\b-?\d+(?:\s+taka)?\s+or more\b|\bat least\s+-?\d+(?:\s+taka)?\b"
+            r"|\bno less than\s+-?\d+\b)"
+        ),
+        "lt": r"(?<!no )\bless than\s+-?\d+\b",
+        "lte": (
+            r"(?:\b-?\d+(?:\s+taka|\s+minutes?\s+ago)?\s+or less\b"
+            r"|\bat most\s+-?\d+(?:\s+taka)?\b|\bno more than\s+-?\d+\b)"
+        ),
+        "in": r"\bis one of (?:these|an empty list of values)\b",
+        "not_in": r"\bis none of (?:these|an empty list of values)\b",
+        "contains_any": r"\bcontains any of these\b",
+        "is_missing": r"\bis missing or null\b",
+    }
+    errors: list[str] = []
+    for op, pattern in markers.items():
+        spoken_count = len(re.findall(pattern, spoken, re.IGNORECASE))
+        if counts.get(op, 0) != spoken_count:
+            errors.append(
+                f"operator {op!r}: AST has {counts.get(op, 0)}, text has {spoken_count}"
+            )
+    group_markers = {
+        "all2": (r"\bboth\b", "all-group"),
+        "any2": (r"\beither\b", "two-way any-group"),
+        "any3": (r"\bany one of these\s*:", "multi-way any-group"),
+        "not": (r"\bit is not the case that\b", "not-group"),
+        "empty_all": (r"\ball of an empty list of conditions\b", "empty all-group"),
+        "empty_any": (r"\bany one of an empty list of conditions\b", "empty any-group"),
+    }
+    for key, (pattern, label) in group_markers.items():
+        spoken_count = len(re.findall(pattern, spoken, re.IGNORECASE))
+        if spoken_count and groups[key] != spoken_count:
+            errors.append(
+                f"{label}: AST has {groups[key]}, text has {spoken_count}"
             )
     return errors
 
@@ -809,6 +911,7 @@ def verify(text: str, candidate: Any) -> VerifyReport:
     report.errors.extend(check_numbers(text, fixed))
     report.errors.extend(check_quoted(text, fixed))
     report.errors.extend(check_types(fixed, text))
+    report.errors.extend(check_condition_language(text, fixed))
 
     return report
 

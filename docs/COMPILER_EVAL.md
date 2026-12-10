@@ -118,6 +118,32 @@ families.
 
 `ruff check .` → **All checks passed!**
 
+### 2.4 Verifier property tests — **measured**
+
+Five hundred seeded, desk-rendered valid ASTs passed `verify()` with zero
+errors. Five hundred AST mutations were also checked; all were rejected or
+normalized back to the original by the deterministic outcome override:
+
+| Mutation | Caught / tested |
+|---|---:|
+| Number | 72 / 72 (100%) |
+| String | 72 / 72 (100%) |
+| Feature decoy sibling | 72 / 72 (100%) |
+| Operator | 71 / 71 (100%) |
+| `all` / `any` swap | 71 / 71 (100%) |
+| Dropped `not` | 71 / 71 (100%) |
+| Outcome | 71 / 71 (100%; corrected to the unambiguous spoken outcome) |
+
+This exposed and fixed false rejections for age-band labels and intrinsic
+feature thresholds, a missed threshold at sentence end, missing operator and
+group-marker verification, and invalid over-depth trees emitted by the random
+gold-rule generator. The generated tree depth is now capped at the loader's
+accepted maximum.
+
+`python tools/eval_compiler.py --offline-replay` was run. No recorded fixture
+file exists at `tests/data/compiler_fixtures.jsonl`, so replay was correctly
+skipped; no model outputs were fabricated.
+
 ---
 
 ## 3. Timing (PS §6.2, PS §12)
@@ -168,6 +194,10 @@ The model's JSON is a *candidate*, never an authority:
   to `unknown.<slug>` (D21) — usable, but never matching.
 - `check_types` compares the leaf value's type against the keyword's declared
   type.
+- Explicit spoken operators and desk-speaker group markers are compared with
+  the candidate AST (`check_condition_language`, RL §1.3 and §1.7). Numeric
+  age-band labels and fixed thresholds intrinsic to features are not treated as
+  independent conditions (D27).
 
 Errors and warnings are different. A candidate with **errors** is rejected and
 the rule becomes a placeholder. A candidate with only **warnings** is usable
