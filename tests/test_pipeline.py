@@ -35,8 +35,16 @@ class StaticCompiler:
     def __init__(self, ast_obj: RulesetAST) -> None:
         self._ast = ast_obj
 
-    async def compile_ruleset(self, raw: dict[str, Any]) -> RulesetAST:
+    async def compile_ruleset(
+        self,
+        raw: dict[str, Any],
+        on_late: Any = None,
+        budget_s: float | None = None,
+    ) -> RulesetAST:
         return self._ast
+
+    def prefetch(self, raw: dict[str, Any]) -> None:
+        return None
 
 
 async def _make_session(

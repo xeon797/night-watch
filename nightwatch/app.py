@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from nightwatch.compiler import build_compiler, get_compiler, set_compiler
 from nightwatch.pipeline import ACK_BODY
 from nightwatch.session import SessionStore
 from nightwatch.validation import ValidationError, validate
@@ -20,14 +22,55 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nightwatch.api")
 
-app = FastAPI(title="Night Watch", version="0.2.0")
+app = FastAPI(title="Night Watch", version="0.3.0")
 store = SessionStore()
+
+
+def _install_compiler() -> None:
+    """Install the compiler for the configured COMPILER_MODE (D15)."""
+    mode = os.environ.get("COMPILER_MODE", "auto").strip().lower()
+    if mode == "handwritten":
+        # Tests and offline runs use the stub; leave it alone.
+        return
+    try:
+        compiler = build_compiler(mode)
+    except Exception:
+        logger.exception("Could not build the %s compiler; keeping the current one", mode)
+        return
+    set_compiler(compiler)
+    logger.info("Compiler installed: mode=%s", mode)
+
+
+_install_compiler()
 
 
 @app.get("/health")
 async def health() -> dict[str, str]:
     """Health check endpoint (PS §5)."""
     return {"status": "ok"}
+
+
+@app.get("/debug/compiler-stats")
+async def compiler_stats(request: Request) -> JSONResponse:
+    """Compiler statistics. Enabled only when DEBUG_TOKEN is set and matches."""
+    expected = os.environ.get("DEBUG_TOKEN")
+    if not expected:
+        return JSONResponse(status_code=404, content={"error": "NOT_FOUND"})
+    if request.headers.get("x-debug-token") != expected:
+        return JSONResponse(status_code=403, content={"error": "FORBIDDEN"})
+    compiler = get_compiler()
+    stats = getattr(compiler, "stats", None)
+    if stats is None or not hasattr(stats, "snapshot"):
+        return JSONResponse(
+            status_code=200,
+            content={"mode": os.environ.get("COMPILER_MODE", "auto"), "stats": None},
+        )
+    snapshot = stats.snapshot()
+    snapshot.pop("cache_size", None)
+    return JSONResponse(
+        status_code=200,
+        content={"mode": os.environ.get("COMPILER_MODE", "auto"), "stats": snapshot},
+    )
 
 
 @app.post("/decide")

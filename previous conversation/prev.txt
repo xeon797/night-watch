@@ -1,0 +1,550 @@
+ You are the lead engineer on "Night Watch", a hackathon API (RUET CSE Fest 2K27). The two spec PDFs and
+  Night_Watch_Night_0.json are in this project folder. Your job in THIS prompt is the deterministic core
+  library plus a deployed skeleton. Later prompts will add the session manager, pipeline/ledger and the
+  Gemini compiler. Do NOT build those now.
+  
+  ## 0. Working rules (write these to AGENTS.md at repo root, and follow them always)
+  - The spec is the only authority. Never invent semantics. Every judgment call goes in
+  docs/SPEC_DECISIONS.md as: ID, question, decision, spec section, where it is implemented.
+  - Cite spec sections in code comments (e.g. "RL §1.4", "PS §10.2").
+  - Tests before moving to the next phase. Commit after each phase with a clear message.
+  - Python 3.12, FastAPI, uvicorn, single worker (state is in memory). Hand-written validation (not
+  Pydantic) for events. Pydantic allowed only for the rule AST.
+  - No secrets in git. Env vars: GEMINI_API_KEY, GEMINI_MODEL.
+  
+  ## 1. Phase A: read and digest the spec
+  1. Convert both PDFs to markdown in docs/ (PyMuPDF or pdftotext -layout). Tables extract badly, so
+  manually fix the keyword table (Rule Language §2) so every row is correct. Copy Night_0.json to
+  tests/data/.
+  2. Write docs/SPEC_DIGEST.md (max 2 pages): pipeline steps, response schema, error table, scoring
+  dimensions, and a "traps" list.
+  3. Create docs/SPEC_DECISIONS.md and record these pre-made decisions:
+     - D1: The service NEVER returns 422. Compilation degrades gracefully (unknown concepts become facts
+  that always read as missing).
+     - D2: Combining matched rules: final decision = most severe of matched rules (DECLINE > HOLD >
+  APPROVE); no match = ruleset default. reason_codes = distinct reasons of all matched rules in evaluation
+  order, dropping NONE if any real reason exists; ["NONE"] if empty; with no match use [default.reason].
+  matched_rules = ids in evaluation order. Freeze = final decision is DECLINE and any matched DECLINE rule
+  has freeze true. All of this lives in rules/resolve.py as one swappable function.
+     - D3: Duplicate detection compares the canonical JSON of the payload excluding received_at.
+     - D4: A FRAUD verdict marks the payee as confirmed_fraud only if ref_seq is a processed TRANSFER in
+  history.
+     - D5: All time math uses fixed UTC+06:00 (Dhaka has no DST).
+  
+  ## 2. Phase B: scaffold and deploy skeleton
+  Create this layout:
+  nightwatch/{app.py, validation.py, session.py, pipeline.py, ledger.py, history.py, rules/{keywords.py,
+  ast.py, evaluator.py, facts.py, features.py, resolve.py}, compiler/ (empty, later)}; tests/; tools/;
+  docs/; requirements.txt (pinned); render.yaml; .python-version; .gitignore; .env.example.
+  - app.py: GET /health returns {"status":"ok"} (200). POST /decide returns a placeholder for now, but
+  must already handle invalid JSON (400 MALFORMED_JSON).
+  - render.yaml: one free web service, Python runtime, build `pip install -r requirements.txt`, start
+  `uvicorn nightwatch.app:app --host 0.0.0.0 --port $PORT --workers 1`, healthCheckPath /health. Tell me
+  exactly what to click in Render to connect the repo.
+  
+  ## 3. Phase C: rules/keywords.py (the keyword table AS DATA)
+  Encode Rule Language §2 completely:
+  - Event types, event.* field paths, built-in facts, outcome words.
+  - Every feature as a declarative spec dict:
+    {name, types:[event types counted], key:
+  account_id|customer.id|card_id|device_id|counterparty.account_id, window_min: int|None, include_current:
+  bool, filter: optional predicate (e.g. success==false, amount>=10000, amount<=100,
+  counterparty.first_seen null/missing), agg: count|sum|max|distinct|latest_field|mins_since, value_field,
+  default: 0|None}
+  - Expand templated names: f.failed_logins_{20,30,45,60}m, f.out_count_{10,15,20,25,30}m,
+  f.out_sum_{15,30,60,90}m. Do NOT add windows the table lacks (e.g. there is NO f.out_count_60m;
+  f.out_cnt_60m is a separate feature).
+  - Generate docs/KEYWORDS_CHECK.md: one row per feature showing its parsed spec next to the original
+  table text, so I can verify by eye. Flag anything you are unsure of.
+  - Expose KEYWORD_SET and lookup helpers. Anything not in the table is "unknown" and reads as missing.
+  
+  ## 4. Phase D: validation.py
+  Implement every error in PS §8.4 with exact status+code: MALFORMED_JSON, MISSING_FIELD (absent or null,
+  except memo and counterparty.first_seen which may be null/absent... first_seen key itself is required
+  but its value may be null), INVALID_FIELD (wrong type, bool-as-int, non-integer or non-positive amount,
+  unknown rail/entry_mode/verdict/segment/age_band, malformed timestamp: must match
+  YYYY-MM-DDTHH:MM:SS+06:00 and be a real date), UNKNOWN_TYPE. Per-type required fields come from PS
+  §7.3-7.7. UNKNOWN_SESSION, UNKNOWN_ACCOUNT, PAYLOAD_MISMATCH and STALE_SEQ are decided later by the
+  session layer; expose clean hooks. Unlisted extra fields are ignored. Table-driven pytest: one case per
+  error per event type, plus valid examples including PS §7.8.
+  
+  ## 5. Phase E: rules/ast.py + evaluator.py
+  - AST per RL §1.1: leaf {fact, op, value}, all, any, not; rule {id, priority, enabled, when,
+  then{decision, reason, freeze}, stop}; ruleset {version, default, rules}.
+  - Evaluator semantics, exactly per RL §1.3-1.4:
+    - eq/neq need same JSON type; booleans are NOT numbers (guard Python's bool-is-int everywhere,
+  including in/not_in element comparison).
+    - gt/gte/lt/lte: fact must be a real number (not bool), value integer.
+    - in/not_in: elements of different type never equal; empty array: in false, not_in true (but still
+  false if fact missing).
+    - contains_any: both sides NFC-normalized and lowercased, fact must be a string, empty array false,
+  empty-string element matches any present string.
+    - is_missing true iff fact missing or null.
+    - For EVERY operator except is_missing, a missing/null/wrong-type fact gives false, including neq and
+  not_in. `not` flips it. Empty all=true, empty any=false.
+  - Rules sorted by (priority, id codepoint order); enabled=false skipped; a stop rule stops only if it
+  MATCHED; non-matching stop rules do nothing.
+  - rules/resolve.py implements D2. Output: EvalResult{decision, reason_codes, matched_rules, freeze,
+  facts_read}. facts_read = the union of every non-event.* fact name referenced by ALL enabled rules
+  (including rules after a stop and rules that did not match), because the response must report them all.
+  - Exhaustive tests: every operator x (present, missing, null, wrong type, bool-vs-int, empty list),
+  nesting, ordering ties, stop semantics, resolve combinations.
+  
+  ## 6. Phase F: history.py, facts.py, features.py
+  - history.py: append-only list of processed events in seq order (valid, non-duplicate, regardless of
+  decision) plus indexes by account, customer, card, device, payee. Store ts as an integer epoch-seconds
+  (UTC+6). Also store beneficiary adds and a set of confirmed-fraud payees (updated later by the ledger).
+  - features.py: ONE generic engine driven by the specs from keywords.py. Semantics (RL §1.6):
+    - A past event counts only if it matches the feature's event types, passes the filter, and has the
+  SAME key value as the current event. If the current event has no value at the key, the feature is None
+  (even counts). Past events with no value there never count.
+    - Window = past events with ts in [t-W, t] inclusive. "Earlier" = already in history.
+  include_current=true adds the current event only if it qualifies (its type is in the feature's types,
+  passes the filter, has the key).
+    - distinct aggregates: values of different types differ, so use (type, value) tuples.
+    - mins_since = floor((t - ts_latest)/60), latest earlier event of the types (and filter) with the same
+  key; None if none.
+    - latest_field (last_memo, last_out_memo, last_reset_method, new_device): take the latest earlier
+  qualifying event, then read its field; if THAT event lacks the field, the result is None (do NOT look
+  further back).
+    - Sums skip events without amount. max/latest return None when nothing qualifies; counts/sums return
+  0.
+  - facts.py resolve(fact_name, event, ctx):
+    - event.<path>: dotted path on the current event; absent or null = missing; "" is present; arrays not
+  addressable.
+    - Built-ins per RL §1.5: account.balance (from a ctx callable, money-out only), txn.hour (Dhaka hour
+  of ts, money-out only), txn.geo_is_home (money-out events carrying a geo, else missing),
+  txn.amount_pct_of_monthly_avg = floor(amount*100/max(1,avg_monthly_out)) integer math,
+  counterparty.is_new (TRANSFER only; first_seen null), counterparty.first_seen_days (Dhaka calendar days
+  between first_seen date and event date; missing if null; TRANSFER only), counterparty.confirmed_fraud
+  (TRANSFER only; boolean, false is a value), counterparty.mins_since_beneficiary_add (latest
+  BENEFICIARY_ADD by the same customer whose beneficiary.account_id == counterparty.account_id; floor
+  minutes; missing if never).
+    - f.<name> via the feature engine. Any unknown name returns missing.
+  - Unit tests: one test per feature at window edges (t-W included, t-W-1s excluded), key-missing case,
+  include_current both ways, distinct type-sensitivity, and a Night 0 reconstruction: history = [LOGIN
+  fail 22:40, LOGIN fail 23:03, SIM_SWAP 23:05], current TRANSFER at 23:20 must give
+  f.mins_since_sim_swap=15, f.failed_logins_45m=2, f.out_count_10m=0, counterparty.is_new=true.
+  
+  ## 7. Acceptance for this prompt
+  - pytest fully green; ruff clean.
+  - /health deployed on Render (or ready to deploy with my exact click-steps).
+  - docs/KEYWORDS_CHECK.md, SPEC_DIGEST.md, SPEC_DECISIONS.md present.
+  - Final message: (a) what's done, (b) every assumption or doubt, (c) the exact public interfaces
+  (function signatures) that Prompt 2 will call: validate(raw)->event|error, History.add(event),
+  compute_fact(name,event,ctx), evaluate(ruleset_ast, event, ctx)->EvalResult.
+  Stop after that. Do not start the session manager, pipeline, ledger or LLM compiler.
+
+○ Thought for 4.3s (Target environment specifies Python 3.12 via configuration files, but the local ru...)
+● Ran 4 commands (Get-ChildItem -Force... ×2 · py --list; where.exe...: failed · git init;)
+● Edited 2 files (AGENTS.md, .gitignore) (ctrl+o to expand)
+
+  Setting up git, .venv, AGENTS.md, and .gitignore while Python packages finish installing.             
+
+○ Thought for 2m 0s (Comprehensive test suite requires coverage across all forty-nine features at wind...)
+● Ran 1 command, checked 1 task (New-Item -ItemType Directory -Force -Path docs, tests\data | Out-Null...)
+● Explored 1 file (Night_Watch_Night_0.json)
+… 61 more actions (4 reads, 42 edits, 14 commands, 1 task: 3 failed) …
+● Edited 2 files (features.py, test_facts_features.py)
+● Ran 2 commands (.\.venv\Scripts\pyth... · git add) (ctrl+o to expand)
+
+  (a) What Is Done                                                                                      
+                                                                                                        
+  • Rules & Spec Artifacts (Phase A)                                                                    
+      • AGENTS.md: Engineering rules written at repo root.                                              
+      • docs/Night_Watch_Problem_Statement.md & docs/Night_Watch_Rule_Language.md: Extracted from PDFs  
+      via pymupdf4llm, with RL §2 keyword tables manually cleaned.                                      
+      • docs/SPEC_DIGEST.md & docs/SPEC_DECISIONS.md: Pipeline, response schema, error table, scoring,  
+      traps, and decisions D1–D5.                                                                       
+      • tests/data/Night_Watch_Night_0.json: Copied to tests/data/.                                     
+  • Project Scaffold & Deploy Skeleton (Phase B)                                                        
+      • nightwatch/app.py: GET /health returns {"status":"ok"} (200); POST /decide rejects              
+      malformed/non-object JSON with 400 {"error":"MALFORMED_JSON"} and returns placeholder ACK         
+      otherwise.                                                                                        
+      • render.yaml, requirements.txt, .python-version, .env.example, .gitignore.                       
+      • Render deploy steps: Push the repo to GitHub -> in Render Dashboard click New + -> Blueprint -> 
+      connect your GitHub repository -> select render.yaml -> set GEMINI_API_KEY when prompted -> click 
+      Apply.                                                                                            
+  • Keyword Table as Data (Phase C)                                                                     
+      • nightwatch/rules/keywords.py: Encodes all 12 rule event types (15 total), 36 event.* fields, 8  
+      built-in facts, outcome words, and all 49 expanded FEATURE_SPECS + KEYWORD_SET.                   
+      • docs/KEYWORDS_CHECK.md: Generated via tools/gen_keywords_check.py with 0 unmatched/flagged rows.
+  • Hand-Written Event Validation (Phase D)                                                             
+      • nightwatch/validation.py: Validates envelope, all 15 event types,                               
+      customer/counterparty/beneficiary/merchant/config blocks, enums, strict bool-vs-int checks, and   
+      YYYY-MM-DDTHH:MM:SS+06:00 calendar timestamps.                                                    
+  • Rule AST, Evaluator & Resolver (Phase E)                                                            
+      • nightwatch/rules/ast.py, nightwatch/rules/evaluator.py, nightwatch/rules/resolve.py: Full RL §1.
+      1–1.4 semantics, (priority, id) ordering, stop-on-match, facts_read across all enabled rules      
+      (excluding event.*), and D2 outcome resolution.                                                   
+  • History, Generic Feature Engine & Facts (Phase F)                                                   
+      • nightwatch/history.py, nightwatch/rules/features.py, nightwatch/rules/facts.py: Append-only     
+      History with key indexes, beneficiary_adds, confirmed_fraud (D4), generic FEATURE_SPECS-driven    
+      engine, all built-in facts (D5), and Night 0 reconstruction test.                                 
+  • Verification: pytest (161 passed) and ruff check . (All checks passed!) are both green after the    
+  final commit.                                                                                         
+  ──────                                                                                                
+  (b) Assumptions & Doubts                                                                              
+                                                                                                        
+  • Python version: Local environment runs Python 3.14.7, while .python-version targets 3.12.8 for      
+  Render per AGENTS.md.                                                                                 
+  • Empty string on required string fields: validation.py checks isinstance(v, str) rather than         
+  rejecting "" on open string fields (e.g. memo, counterparty.name, method). If an empty ID should be   
+  INVALID_FIELD, that can be tightened later.                                                           
+  • Evaluation facts_read shape: EvalResult.facts_read is a dict[str, Any] mapping every non-event.*    
+  fact name referenced by enabled rules to its resolved value (None if missing), ready to serialize     
+  directly as response.facts.                                                                           
+  • f.cust_amt_60m & f.dev_people_60m: Both mix LOGIN with money/transfer events; compute_feature       
+  handles missing amount by skipping non-int values in sum and handles distinct with (json_type, value) 
+  tuples.                                                                                               
+  ──────                                                                                                
+  (c) Public Interfaces for Prompt 2                                                                    
+                                                                                                        
+  • Validation (nightwatch/validation.py):                                                              
+      • validate(raw: Any) -> dict[str, Any] | ValidationError                                          
+      • make_error(status: int, code: str) -> ValidationError (with .status, .code, .to_dict())         
+  • History (nightwatch/history.py):                                                                    
+      • History.add(self, event: dict[str, Any]) -> None                                                
+      • History.mark_confirmed_fraud(self, payee_account_id: str) -> None                               
+      • History.is_confirmed_fraud(self, payee_account_id: str) -> bool                                 
+  • Facts (nightwatch/rules/facts.py):                                                                  
+      • FactContext(history: History, get_balance: Callable[[str], int | None] | None = None)           
+      • compute_fact(name: str, event: dict[str, Any], ctx: FactContext | None = None) -> Any           
+  • Rule Evaluator (nightwatch/rules/evaluator.py):                                                     
+      • evaluate(ruleset_ast: RulesetAST, event: dict[str, Any], ctx: Any = None) -> EvalResult         
+      • EvalResult(decision: str, reason_codes: list[str], matched_rules: list[str], freeze: bool,      
+      facts_read: dict[str, Any])                                                                       
+                                                                                                        
+
+────────────────────────────────────────────────────────────
+> Continue as lead engineer on "Night Watch". Prompt 1 delivered the deterministic core (validation,
+  keywords, evaluator, resolve, history, features, facts). THIS prompt builds the stateful layer and wires
+  /decide end to end. Re-read AGENTS.md first and obey it. Do NOT build the Gemini compiler, persistence,
+  or keepalive yet (Prompts 3 and 5).
+  
+  ## Phase 0: verify the foundation (short)
+  1. Read the code you wrote. Confirm and report in 5 lines: what validate() returns on success (raw dict
+  or normalized copy? is ts parsed?), how History.add derives epoch seconds, and that evaluate() is pure
+  (never mutates history or ruleset).
+  2. Make sure `PYTHON_VERSION=3.12.8` is set in render.yaml envVars and .python-version. If `uv` or pyenv
+  is available, run the full test suite under Python 3.12 as well as the local interpreter. Fix any
+  incompatibility.
+  3. Make History.add robust: it must be safe to call for every event type that carries a customer. Do NOT
+  add SESSION_START, RULES_UPDATE or SESSION_END to History (no feature reads them). DO add LOGIN,
+  DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT and all money events (money
+  events are added regardless of decision).
+  
+  ## Phase 1: record these decisions in docs/SPEC_DECISIONS.md BEFORE coding
+  - D6 (ordering): Events are processed strictly in seq order via a next_seq pointer. An arrival with seq
+  > next_seq is buffered. A gap timer is armed when the head slot (next_seq) is missing while the buffer
+  is non-empty; duration = clamp(config.gap_timeout_ms, 10, 3000) ms, measured from the moment the head
+  became blocked. On expiry, give up the ENTIRE contiguous missing run from next_seq up to (lowest
+  buffered seq - 1) at once, then drain. After any drain, if still blocked, re-arm a fresh timer for the
+  new head.
+  - D7 (hard cap): every buffered request also has a cap timer of MAX_WAIT_S = 5.5 s from its arrival. On
+  expiry, give up all missing slots below that seq and drain. No request may ever wait on the buffer
+  longer than this (PS §12: 8 s limit).
+  - D8 (given up): given-up seqs go into session.given_up and stay given up. A late arrival of a given-up
+  or already-passed seq that has no stored response gets 409 STALE_SEQ and changes no state.
+  - D9 (idempotency): payload hash = sha256 of canonical JSON (sort_keys, no spaces, ensure_ascii=False)
+  of the event minus received_at. Same seq + same hash: if answered, return the stored (status, body)
+  verbatim; if still pending, await the same future. Same seq + different hash: 409 PAYLOAD_MISMATCH. Only
+  HTTP 200 responses and 409s-by-state are never stored; 400 responses are NEVER stored and never take the
+  seq's turn (PS §8.4).
+  - D10: SESSION_START with seq != 1 returns 400 INVALID_FIELD.
+  - D11 (compile failure): never 422. The compiler interface always returns a RulesetAST. version and
+  default come from the JSON (not English), so they survive. Each rule compiles independently; a rule that
+  cannot compile becomes a never-matching placeholder rule (keeps its id/priority/enabled) and is logged.
+  A RULES_UPDATE that fails entirely leaves the previous ruleset in force. Response is always ACK.
+  - D12 (robustness): rule evaluation or fact computation raising an unexpected exception must not produce
+  a 500. Fall back to the ruleset default decision, empty matched_rules, facts {}, log the traceback.
+  Compute-then-commit: compute the decision with no state mutation, then apply all mutations in one
+  non-awaiting block, so a failure can never leave half-applied money state.
+  - D13: balance_after on step-2 and step-3 declines = current available balance, unchanged. Money-in and
+  steps 2/3 responses carry facts {} (they do not reach the rule engine).
+  - D14 (hold-hour bucket): hour key = event ts epoch_seconds // 3600 (the +06:00 offset is a whole number
+  of hours, so this equals the Dhaka-clock hour bucket).
+  
+  ## Phase 2: compiler interface + hand-written Night 0 stub (nightwatch/compiler/)
+  - compiler/__init__.py: `class RuleCompiler(Protocol): async def compile_ruleset(self, raw: dict) ->
+  RulesetAST` plus `get_compiler()` / `set_compiler(c)` module-level registry. Default compiler =
+  HandwrittenCompiler.
+  - compiler/handwritten.py: maps sha256(text.strip()) -> compiled rule dict {when, then, stop} for the
+  three Night 0 texts (R-1 ATO-02, R-2 ATO-02, R-2 ATO-03). Use the exact JSON listing in RL §1.7 (page 8)
+  as the source. Unknown text -> never-matching placeholder + warning log. Build the RulesetAST from raw
+  version/default/rules (id, priority, enabled) plus compiled parts.
+  - Write docs/AST_JSON.md: the exact JSON shape of a compiled rule (RL §1.1) and the loader
+  `ruleset_from_compiled(version, default, rules_with_compiled) -> RulesetAST` with validation (max
+  nesting 5, valid ops, valid enums). Prompt 3's Gemini output will be parsed with this loader, so make
+  the schema strict and its errors readable.
+  
+  ## Phase 3: ledger.py (pure, no I/O, fully unit-testable)
+  class Ledger(opening: dict[account_id,int], hold_capacity: int):
+  - available(acct)->int, credit(acct, amt), frozen set + freeze(acct) + is_frozen(acct).
+  - reserve(seq, acct, amt, receiver|None) for HOLD: available -= amt, open hold record. release(seq):
+  available += amt (FRAUD). capture(seq): hold closed, no balance change; if receiver, credit receiver
+  (LEGIT). Each hold resolves at most once; further verdicts are no-ops. Return value tells the caller
+  what happened.
+  - debit_approved(acct, amt) for APPROVE. credit_in(acct, amt).
+  - capacity: hour_counts[hour_key]; can_hold(hour_key) -> count < capacity; use_capacity(hour_key).
+  Capacity never returns, even after release/capture (PS §10.3). Only FINAL holds consume capacity.
+  - check_invariants(): all available >= 0 and sum(available)+sum(open holds) == sum(opening) + credits_in
+  - outflow_final, where outflow_final = approved or captured non-INTERNAL debits (INTERNAL moves are net
+  zero inside the bank). Use it in tests and as a debug assertion.
+  
+  ## Phase 4: pipeline.py: `async def process(sess, event) -> tuple[int, dict]` (never raises)
+  By type:
+  - SESSION_START: initialize ledger from config.accounts, compile config.rules, ACK.
+  - RULES_UPDATE: compile, then swap sess.ruleset (applies to later seqs only), ACK. On total failure keep
+  the old ruleset, ACK.
+  - LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, SESSION_END: add to History (except
+  SESSION_END), ACK. Exactly {"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}.
+  - ANALYST_VERDICT (PS §10.4): look up sess.records[ref_seq] (only processed events are in records;
+  ref_seq must be < this seq).
+    - If the stored FINAL decision was HOLD and the hold is open: FRAUD -> ledger.release; LEGIT ->
+  ledger.capture (credits the receiver on an INTERNAL transfer, even if the receiver is frozen).
+    - Otherwise no money effect.
+    - Independently: if verdict is FRAUD and the referenced record is a processed TRANSFER (whatever its
+  decision), history.mark_confirmed_fraud(counterparty.account_id) (D4). Repeats change nothing.
+    - Add to History, ACK.
+  - SALARY_CREDIT, REMITTANCE_IN (step 1): credit always, even if frozen. Response APPROVE, ["NONE"], [],
+  [], balance_after, explanation, no facts.
+  - Money-out (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY), PS §10.2 in exact order:
+    2. frozen -> DECLINE ["ACCOUNT_FROZEN"], matched [], actions [].
+    3. available < amount -> DECLINE ["INSUFFICIENT_FUNDS"] (equal is allowed).
+    4. evaluate(sess.ruleset, event, FactContext(sess.history, get_balance=ledger.available)) with the
+  CURRENT event NOT yet in history (features handle include_current themselves).
+    5. If decision == HOLD and not ledger.can_hold(hour_key): decision=APPROVE,
+  reason_codes=["HOLD_CAPACITY_EXCEEDED"], matched_rules unchanged. Else if HOLD: use_capacity.
+    6. If final decision == DECLINE and result.freeze: actions=[{"type":"FREEZE","account_id":acct}] and
+  ledger.freeze. Else actions=[].
+    7. Apply money: APPROVE -> debit (and credit receiver immediately if rail == INTERNAL); HOLD ->
+  reserve (store receiver if INTERNAL); DECLINE -> nothing. balance_after = available(account_id) after.
+  Store a Record(seq, type, account_id, amount, final decision, rail, counterparty id, receiver) in
+  sess.records.
+    - Steps 2 and 3 responses are also stored and the event also goes into History (history is every
+  processed event regardless of decision). History.add happens AFTER evaluation for every money-out event.
+    - Response: decision, reason_codes, matched_rules, actions, balance_after, facts (= result.facts_read
+  for events that reached step 4), explanation. Explanation format like the Night 0 sample: "HOLD by
+  R-ATO-03 (ACCOUNT_TAKEOVER); facts: a=1, b=true." (not scored; make it faithful for every path,
+  including system codes).
+  - Money-out events with a default-only outcome: reason_codes = [default.reason] per D2.
+  
+  ## Phase 5: session.py + app.py
+  Session fields: id, config, next_seq=1, buffer{seq: Pending(event, hash, future)}, responses{seq: (hash,
+  status, body)}, given_up set, draining flag, gap_timer handle, history, ledger, ruleset, records,
+  proc_log (list of ("processed"|"given_up", seq); Prompt 5 will use it for crash replay), ended.
+  SessionStore: dict[session_id, Session] (plain dict, event loop is single-threaded).
+  `async def submit(event) -> (status, body)` order of checks (event already passed validate()):
+  1. session lookup. SESSION_START with no session: reject seq != 1 (D10), else create the session shell
+  and continue. Non-start with no session: 400 UNKNOWN_SESSION.
+  2. If seq in responses: same hash -> return the stored reply; different -> 409 PAYLOAD_MISMATCH.
+  3. If seq in buffer (pending or in flight): same hash -> await that future; different -> 409
+  PAYLOAD_MISMATCH.
+  4. If seq < next_seq or seq in given_up: 409 STALE_SEQ.
+  5. Money events: account_id (and counterparty.account_id when rail == INTERNAL) must be in
+  config.accounts, else 400 UNKNOWN_ACCOUNT. Nothing is stored for a 400.
+  6. Insert Pending, arm the cap timer (D7); if seq != next_seq arm the gap timer (D6); call drain();
+  return await future.
+  `async def drain(sess)`: guarded by sess.draining (return immediately if already draining). Loop: peek
+  buffer[next_seq]; if absent break; run `await process(...)`; store the response; set the future; delete
+  from buffer; next_seq += 1. IMPORTANT: leave the entry in the buffer until its response is stored, so
+  duplicates arriving mid-processing resolve to the same future rather than STALE_SEQ. No await between
+  the final "buffer empty" check and `draining = False`. After the loop, re-arm the gap timer if still
+  blocked. Timer callbacks (gap and cap) are no-ops when stale or when sess.draining is true; they trigger
+  drain via asyncio.create_task and the drain tail re-arms. Cancel timers when the buffer empties.
+  app.py: POST /decide reads the raw body, json-decodes (MALFORMED_JSON on failure or non-object),
+  validate(), then submit(), returns JSONResponse(status, body). Add a defensive try/except that logs and
+  returns the least-wrong response; never leak a 500 for a bug in a known path. One structured log line
+  per event (session, seq, type, decision, elapsed ms). Keep uvicorn at 1 worker.
+  
+  ## Phase 6: tools/replay.py (usable locally and against the Render URL)
+  `python tools/replay.py <night.json> --url http://localhost:8000 [--session-suffix X]`
+  - Rewrites session_id with the suffix so reruns don't collide.
+  - Executes deliveries by wave: "seq" = sequential awaits; "ooo" = take the seqs in waves[].order, fire
+  them concurrently with 20-40 ms stagger in that order, gather. Unknown wave kinds: treat as sequential
+  and warn.
+  - Compares status, decision, reason_codes, matched_rules, actions, balance_after (when expected has it),
+  and every key in expected facts (ignore explanation and extra keys). Prints a per-delivery PASS/FAIL
+  with diffs and a summary of checks passed/total. Exit code 1 on any failure.
+  
+  ## Phase 7: tests (pytest, pytest-asyncio or anyio; httpx.AsyncClient with ASGITransport; use
+  gap_timeout_ms of 50-100 in tests)
+  - tests/test_night0.py: replay Night_Watch_Night_0.json through the real ASGI app; every delivery must
+  match, including seq 6 HOLD, matched_rules ["R-ATO-03"], facts (15, true, 0, 2) and balance_after 65000.
+  - tests/test_session.py: in-order; reversed order of 10 events; ooo [4,3]; a dropped seq released after
+  the gap timeout and late copy -> 409 STALE_SEQ with no state change; multi-seq missing run given up at
+  once; two separate gaps; cap timer forces release; duplicate after answered returns identical body even
+  after a RULES_UPDATE; duplicate while pending returns the same body; payload mismatch -> 409; invalid
+  event (400) does not consume its seq: send invalid seq 3, valid seq 3 afterwards works; UNKNOWN_SESSION;
+  UNKNOWN_ACCOUNT for a money event and for an INTERNAL counterparty; a duplicate SESSION_START replays;
+  SESSION_START seq 2 -> 400; two sessions interleaved don't leak state (Isolation).
+  - tests/test_ledger.py + tests/test_pipeline.py: frozen -> ACCOUNT_FROZEN; insufficient funds incl. the
+  equality boundary; capacity (capacity 2, three holds in one hour: third becomes APPROVE with
+  HOLD_CAPACITY_EXCEEDED and matched_rules kept; next hour resets; capacity not returned after
+  FRAUD/LEGIT; a converted HOLD uses no capacity); freeze only when a matched DECLINE rule has freeze
+  true; DECLINE without freeze; default-only outcome; stop semantics; INTERNAL approve credits instantly;
+  INTERNAL hold credits only on LEGIT; FRAUD releases; repeated verdict no-op; verdict on non-hold /
+  future ref_seq / never-processed ref_seq / non-money event; FRAUD verdict marks payee so
+  counterparty.confirmed_fraud becomes true (false before); money-in into a frozen account credited; facts
+  present only on events that reached the engine.
+  - Property test (hypothesis): random sequences of money events and verdicts keep
+  Ledger.check_invariants() true and never produce a negative available balance.
+  - Concurrency test: 30 simultaneous requests for one account, random arrival order, total debits never
+  exceed the balance; plus 5 sessions at once; every response under 2 s with a small-ish history. Add a
+  micro-benchmark: a session with 3000 history events evaluates a 5-rule ruleset in well under 50 ms per
+  event; if not, report the slow feature and fix the indexing.
+  
+  ## Acceptance
+  - pytest green (also under 3.12), ruff clean, Night 0 replay passes 100% of checks both via pytest and
+  via tools/replay.py against a locally running uvicorn.
+  - Commit after each phase. Push to GitHub so Render redeploys, and tell me the exact command to replay
+  Night 0 against my Render URL.
+  - Final message: (a) done list, (b) every assumption or doubt, (c) exact function signatures Prompt 3
+  needs: RuleCompiler protocol, ruleset_from_compiled, the AST JSON schema doc path, (d) list of any spec
+  ambiguity you hit that is not already in SPEC_DECISIONS.md.
+  Stop after that. Do not build the Gemini compiler.
+
+○ Thought for 1m 16s (Targeting the test suite validation for Phase 7 requires replaying scenario payl...)
+● Explored 4 files (AGENTS.md, validation.py, history.py, +1)
+● Ran (where.exe uv 2>$null; where.exe pyenv 2>$null; py --list)
+… 35 more actions (22 edits, 13 commands: 2 failed) …
+● Edited 1 file (test_pipeline.py)
+● Ran 4 commands (+1 · .\.venv\Scripts\ruff... · $proc = Start-Proces... · git add) (ctrl+o to expand)
+
+  Phase 0 Verification (5 lines)                                                                        
+                                                                                                        
+  1. validate(raw) returns the raw dict unmodified (preserving extra fields; ts is validated via        
+  parse_dhaka_ts without mutating raw).                                                                 
+  2. History.add(event) derives ts_epoch via parse_dhaka_ts(event.get("ts")) (fixed UTC+06:00) and now  
+  skips SESSION_START, RULES_UPDATE, and SESSION_END.                                                   
+  3. evaluate(ruleset_ast, event, ctx) is pure: it never mutates history or ruleset_ast, caching per-   
+  call fact lookups locally.                                                                            
+  4. PYTHON_VERSION=3.12.8 is set in render.yaml and .python-version.                                   
+  5. Note: uv, pyenv, and a local Python 3.12 binary are not installed on this machine, so tests ran    
+  under local Python 3.14.7 (all code uses 3.12-compatible syntax).                                     
+  ──────                                                                                                
+  (a) Done List                                                                                         
+                                                                                                        
+  • Phase 0–1: Updated render.yaml, hardened History.add, and recorded D6–D14 in docs/SPEC_DECISIONS.md.
+  • Phase 2: Implemented RuleCompiler protocol & registry in nightwatch/compiler/__init__.py, Night 0   
+  HandwrittenCompiler in nightwatch/compiler/handwritten.py, strict AST validator ruleset_from_compiled 
+  in nightwatch/compiler/loader.py, and docs/AST_JSON.md.                                               
+  • Phase 3: Implemented pure Ledger with available, credit_in, credit, debit_approved, reserve, release,
+  capture, freeze, hourly capacity, and check_invariants().                                             
+  • Phase 4: Implemented async process with compute-then-commit isolation and all PS §10.1–10.5         
+  mechanics.                                                                                            
+  • Phase 5: Implemented SessionStore (strict seq ordering, gap & 5.5 s cap timers, idempotency, 400/409
+  handling) and wired /decide in nightwatch/app.py.                                                     
+  • Phase 6: Implemented tools/replay.py supporting seq and staggered ooo waves.                        
+  • Phase 7: Added tests/test_night0.py, tests/test_session.py, tests/test_pipeline.py,                 
+  tests/test_concurrency_perf.py, and Hypothesis property tests in tests/test_ledger.py.                
+  • Verification: pytest passed 179/179 tests, ruff check . passed with 0 issues, and tools/replay.py   
+  against local uvicorn passed 40/40 checks.                                                            
+  • Git / Render: Committed after every phase (279f596 on master). No git remote is configured locally  
+  yet—once you add your GitHub remote (git remote add origin <repo-url> && git push -u origin master),  
+  Render will auto-deploy.                                                                              
+                                                                                                        
+  Replay Night 0 against your Render URL:                                                               
+                                                                                                        
+    python tools/replay.py tests/data/Night_Watch_Night_0.json --url https://<your-service>.onrender.com
+    --session-suffix render-1                                                                           
+  ──────                                                                                                
+  (b) Assumptions & Doubts                                                                              
+                                                                                                        
+  • Python 3.12 local verification: Only Python 3.14.7 is installed locally; 3.12 compatibility should  
+  be confirmed on Render's build logs.                                                                  
+  • hypothesis in requirements.txt: hypothesis was installed in .venv for property tests in             
+  tests/test_ledger.py but not added to requirements.txt (runtime dependencies remain minimal).         
+  • Out-of-order SESSION_START: Assumes the grader always sends SESSION_START (seq=1) first and waits   
+  for its ACK before sending other events (PS §6).                                                      
+  ──────                                                                                                
+  (c) Public Interfaces for Prompt 3                                                                    
+                                                                                                        
+  • RuleCompiler protocol (nightwatch/compiler/__init__.py):                                            
+    class RuleCompiler(Protocol):                                                                       
+        async def compile_ruleset(self, raw: dict[str, Any]) -> RulesetAST: ...                         
+                                                                                                        
+    def get_compiler() -> RuleCompiler                                                                  
+    def set_compiler(compiler: RuleCompiler) -> None                                                    
+                                                                                                        
+  • AST loader & placeholder helper (nightwatch/compiler/loader.py):                                    
+    def ruleset_from_compiled(                                                                          
+        version: str,                                                                                   
+        default: dict[str, Any],                                                                        
+        rules_with_compiled: list[dict[str, Any]],                                                      
+    ) -> RulesetAST                                                                                     
+                                                                                                        
+    def placeholder_compiled_rule(rule_meta: dict[str, Any]) -> dict[str, Any]                          
+                                                                                                        
+  • AST JSON Schema Doc: docs/AST_JSON.md                                                               
+  ──────                                                                                                
+  (d) Spec Ambiguities Not in SPEC_DECISIONS.md                                                         
+                                                                                                        
+  • Multiple gaps below a cap-timer-expired seq: When a cap timer fires for target_seq and there are    
+  multiple missing slots below target_seq, SessionStore._on_cap_timeout marks all missing slots in      
+  [next_seq, target_seq) as given_up so drain can advance to target_seq without waiting for a second gap
+  timeout.                                                                                              
+  • Explanation string format on system declines: PS §8.2 states explanation is not scored; we formatted
+  step 2/3 system declines as "DECLINE by system (ACCOUNT_FROZEN)." / "DECLINE by system                
+  (INSUFFICIENT_FUNDS).".                                                                               
+> /model
+  ⎿  Exited /model command
+────────────────────────────────────────────────────────────
+> Four items to handle:
+  
+  No git remote yet. Render can't deploy until you run git remote add origin <url> && git push -u origin
+  master. Do this now and replay Night 0 against the Render URL before Prompt 3, so a deploy problem shows
+  up early.
+  hypothesis is missing from requirements.txt. That's fine for runtime, but Prompt 3 adds
+  requirements-dev.txt so the tests are reproducible.
+  Python 3.12 is unverified locally. Read Render's build log for the first deploy.
+  Compile time is now the main latency risk. process() awaits the compiler inside drain(), so a slow
+  compile blocks every buffered event behind it. A held-back RULES_UPDATE could also exceed the 8 s limit
+  if the gap timer (1.5 s) and the compile run back to back. Prompt 3 handles this with compile prefetch
+  on arrival, a hard compile budget, hedged requests, and late-patching of rules that finish compiling
+  after the deadline. Heres the render project link :
+  https://dashboard.render.com/project/prj-dcd9ojnlot8c73a7t2ig
+
+○ Thought for 14.1s (Absence of the repository on the target remote indicates initialization is requir...)
+● Ran 4 commands (+2 · gh repo list xeon797... · gh repo create night...) (ctrl+o to expand)
+
+  Created private GitHub repo https://github.com/xeon797/night-watch and pushed master to origin.       
+                                                                                                        
+  Next steps on Render (your project https://dashboard.render.com/project/prj-dcd9ojnlot8c73a7t2ig):    
+                                                                                                        
+  1. Click New + → Blueprint (or Web Service inside the project).                                       
+  2. Connect GitHub repo xeon797/night-watch (branch master).                                           
+  3. Render will read render.yaml (PYTHON_VERSION=3.12.8, pip install -r requirements.txt, uvicorn      
+  nightwatch.app:app --host 0.0.0.0 --port $PORT --workers 1, health check /health). Enter your         
+  GEMINI_API_KEY when prompted (or leave a placeholder for now).                                        
+  4. Once the deploy finishes, check the Logs tab to confirm Python 3.12.8 was used and /health is green,
+  then paste your Render service URL (https://<your-service>.onrender.com) here so I can run            
+  tools/replay.py against it.                                                                           
+
+────────────────────────────────────────────────────────────
+> its deploying for 7 mins now
+
+  Render free-tier first builds often take 5–10 minutes while installing wheels and starting the        
+  instance.                                                                                             
+                                                                                                        
+  Check the Logs tab on your Render service:                                                            
+                                                                                                        
+  • If it's still on pip install -r requirements.txt or Building..., give it another couple of minutes. 
+  • If it's stuck on Waiting for health check at /health or shows an error, paste the last ~20 lines of 
+  the log here and I'll fix it right away.                                                              
+  • Once it says Live, paste the https://....onrender.com URL and I'll replay Night 0 against it.       
+
+────────────────────────────────────────────────────────────
+> ok done. heres the url : https://night-watch-2mkc.onrender.com
+
+● Ran (.\.venv\Scripts\python.exe -c "import httpx; r = httpx.get('https://night-...) (ctrl+o to expand)
+
+  Live Render verification against https://night-watch-2mkc.onrender.com succeeded:                     
+                                                                                                        
+  • GET /health → 200 {"status":"ok"}                                                                   
+  • python tools/replay.py tests/data/Night_Watch_Night_0.json --url                                    
+  https://night-watch-2mkc.onrender.com --session-suffix render-1 → 40/40 checks passed (seq=1 through  
+  seq=7, including out-of-order 4, 3 and seq=6 HOLD with all 4 facts).                                  
+                                                                                                        
+  Ready for Prompt 3 whenever you are.    

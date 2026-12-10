@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from nightwatch.compiler import HandwrittenCompiler, get_compiler, ruleset_from_compiled
+from nightwatch.compiler import HandwrittenCompiler, ruleset_from_compiled
 
 
 @pytest.mark.anyio
@@ -16,8 +16,7 @@ async def test_handwritten_compiler_night0() -> None:
     r1_raw = night0["deliveries"][0]["event"]["config"]["rules"]
     r2_raw = night0["deliveries"][4]["event"]["rules"]
 
-    compiler = get_compiler()
-    assert isinstance(compiler, HandwrittenCompiler)
+    compiler = HandwrittenCompiler()
 
     ast1 = await compiler.compile_ruleset(r1_raw)
     assert ast1.version == "R-1"

@@ -198,3 +198,97 @@ def is_feature(name: str) -> bool:
 def get_feature_spec(name: str) -> dict[str, Any] | None:
     """Return the declarative feature spec dict, or None if unknown."""
     return FEATURE_SPECS.get(name)
+
+
+# ---------------------------------------------------------------------------
+# Value types per fact keyword (RL §2 types; needed by the compiler verifier).
+#
+# "int"    - whole numbers only
+# "bool"   - true/false only (never a number)
+# "str"    - text only
+# "any"    - the keyword may hold any JSON type (e.g. event.type, event.verdict)
+# ---------------------------------------------------------------------------
+
+_BUILTIN_FACT_TYPES: dict[str, str] = {
+    "account.balance": "int",
+    "txn.hour": "int",
+    "txn.geo_is_home": "bool",
+    "txn.amount_pct_of_monthly_avg": "int",
+    "counterparty.is_new": "bool",
+    "counterparty.first_seen_days": "int",
+    "counterparty.confirmed_fraud": "bool",
+    "counterparty.mins_since_beneficiary_add": "int",
+}
+
+_EVENT_FIELD_TYPES: dict[str, str] = {
+    "event.type": "str",
+    "event.amount": "int",
+    "event.account_id": "str",
+    "event.customer.id": "str",
+    "event.customer.segment": "str",
+    "event.customer.age_band": "str",
+    "event.customer.account_age_days": "int",
+    "event.customer.last_active_days": "int",
+    "event.customer.avg_monthly_out": "int",
+    "event.customer.home_geo": "str",
+    "event.geo": "str",
+    "event.device_id": "str",
+    "event.rail": "str",
+    "event.memo": "str",
+    "event.counterparty.account_id": "str",
+    "event.counterparty.bank": "str",
+    "event.counterparty.name": "str",
+    "event.counterparty.first_seen": "str",
+    "event.agent_id": "str",
+    "event.card_id": "str",
+    "event.merchant.id": "str",
+    "event.merchant.category": "str",
+    "event.merchant.country": "str",
+    "event.entry_mode": "str",
+    "event.biller_category": "str",
+    "event.source": "str",
+    "event.source_country": "str",
+    "event.success": "bool",
+    "event.old_device_id": "str",
+    "event.new_device_id": "str",
+    "event.method": "str",
+    "event.beneficiary.account_id": "str",
+    "event.beneficiary.bank": "str",
+    "event.beneficiary.name": "str",
+    "event.ref_seq": "int",
+    "event.verdict": "str",
+}
+
+# Features whose aggregate yields a number (count / sum / max / mins_since).
+_NUMERIC_AGGS = frozenset({"count", "sum", "max", "mins_since"})
+
+# Features that read a text field off the latest qualifying event.
+_LATEST_FIELD_FEATURES: dict[str, str] = {
+    "f.last_memo": "str",
+    "f.last_out_memo": "str",
+    "f.last_reset_method": "str",
+    "f.new_device": "str",
+}
+
+
+def _build_fact_types() -> dict[str, str]:
+    types: dict[str, str] = {}
+    types.update(_BUILTIN_FACT_TYPES)
+    types.update(_EVENT_FIELD_TYPES)
+    for name, spec in FEATURE_SPECS.items():
+        if name in _LATEST_FIELD_FEATURES:
+            types[name] = _LATEST_FIELD_FEATURES[name]
+        elif spec["agg"] in _NUMERIC_AGGS:
+            types[name] = "int"
+        else:
+            types[name] = "any"
+    return types
+
+
+#: Value type of every fact keyword (RL §2). Unknown facts are absent here.
+FACT_TYPES: dict[str, str] = _build_fact_types()
+
+
+def fact_type(name: str) -> str | None:
+    """Return the declared value type of a fact keyword, or None if unknown."""
+    return FACT_TYPES.get(name)

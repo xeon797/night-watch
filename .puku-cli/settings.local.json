@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./.venv/Scripts/python.exe -m pytest -q)",
+      "Bash(./.venv/Scripts/ruff.exe check:*)",
+      "Bash(grep -n -E \"^#{1,4} \" docs/Night_Watch_Problem_Statement.md)",
+      "Bash(grep -n -E \"^#{1,4} \" docs/Night_Watch_Rule_Language.md)",
+      "Bash(curl -s -m 20 -w \"\\\\nHTTP:%{http_code}\\\\n\" https://night-watch-2mkc.onrender.com/health)"
+    ]
+  }
+}

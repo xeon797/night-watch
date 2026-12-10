@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from nightwatch.compiler.loader import placeholder_compiled_rule, ruleset_from_compiled
@@ -79,7 +80,12 @@ NIGHT0_BY_SHA256: dict[str, dict[str, Any]] = {
 class HandwrittenCompiler:
     """Compiles Night 0 rule texts by exact SHA-256; unknown texts degrade to placeholders (D11)."""
 
-    async def compile_ruleset(self, raw: dict[str, Any]) -> RulesetAST:
+    async def compile_ruleset(
+        self,
+        raw: dict[str, Any],
+        on_late: Callable[[str, dict[str, Any]], None] | None = None,
+        budget_s: float | None = None,
+    ) -> RulesetAST:
         version = raw["version"]
         default = raw["default"]
         compiled_rules: list[dict[str, Any]] = []
@@ -103,3 +109,6 @@ class HandwrittenCompiler:
                     **part,
                 })
         return ruleset_from_compiled(version, default, compiled_rules)
+
+    def prefetch(self, raw: dict[str, Any]) -> None:
+        """No-op: the handwritten compiler needs no prefetch (D19)."""

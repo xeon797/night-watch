@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from nightwatch.compiler import get_compiler
 from nightwatch.history import History
 from nightwatch.ledger import Ledger
 from nightwatch.pipeline import Record, process
@@ -15,6 +17,8 @@ from nightwatch.rules.ast import RulesetAST
 from nightwatch.rules.keywords import MONEY_TYPES
 
 MAX_WAIT_S = 5.5  # D7: hard wait cap well below 8 s HTTP timeout
+
+logger = logging.getLogger(__name__)
 
 
 def payload_hash(event: dict[str, Any]) -> str:
@@ -56,6 +60,7 @@ class Session:
     history: History = field(default_factory=History)
     ledger: Ledger | None = None
     ruleset: RulesetAST | None = None
+    ruleset_generation: int = 0
     records: dict[int, Record] = field(default_factory=dict)
     proc_log: list[tuple[str, int]] = field(default_factory=list)
     ended: bool = False
@@ -205,6 +210,15 @@ class SessionStore:
         pending = Pending(event=event, payload_hash=phash, future=fut)
         sess.buffer[seq] = pending
         pending.cap_timer = loop.call_later(MAX_WAIT_S, self._on_cap_timeout, sess, seq)
+
+        if ev_type == "RULES_UPDATE":
+            # D19: start compiling now, even though the event may still be
+            # waiting for its turn behind a gap. The compile overlaps the
+            # gap timer.
+            try:
+                get_compiler().prefetch(event.get("rules") or {})
+            except Exception:
+                logger.exception("prefetch failed for session=%s seq=%s", sid, seq)
 
         if seq != sess.next_seq:
             self._arm_gap_timer(sess)

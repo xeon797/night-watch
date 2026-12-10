@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from nightwatch.compiler import get_compiler
+from nightwatch.compiler.gemini_compiler import (
+    BUDGET_RULES_UPDATE_S,
+    BUDGET_SESSION_START_S,
+)
 from nightwatch.ledger import Ledger
-from nightwatch.rules.ast import RulesetAST, RulesetDefault
+from nightwatch.rules.ast import CompiledRule, RulesetAST, RulesetDefault
 from nightwatch.rules.evaluator import EvalResult, evaluate
 from nightwatch.rules.facts import FactContext
 from nightwatch.rules.keywords import MONEY_IN_TYPES, MONEY_OUT_TYPES
@@ -76,6 +81,66 @@ def _fallback_ruleset(raw_rules: dict[str, Any]) -> RulesetAST:
         default=RulesetDefault(decision=decision, reason=reason),
         rules=[],
     )
+
+
+def _next_generation(sess: Any) -> int:
+    """Bump the session's ruleset generation token (D18)."""
+    generation = int(getattr(sess, "ruleset_generation", 0)) + 1
+    sess.ruleset_generation = generation
+    return generation
+
+
+def _late_patch_factory(sess: Any) -> Callable[[str, dict[str, Any]], None]:
+    """Build the late-patch callback for one compile (D18).
+
+    The patch is applied only when the session's current ruleset is still the
+    one this compile produced. The whole replacement happens in a single
+    non-awaiting block, so no event can observe a half-patched ruleset.
+    """
+    generation = int(getattr(sess, "ruleset_generation", 0))
+
+    def _patch(rule_id: str, compiled: dict[str, Any]) -> None:
+        if int(getattr(sess, "ruleset_generation", 0)) != generation:
+            logger.info(
+                "late patch for rule id=%s skipped: the ruleset changed since the compile "
+                "(generation %s is now %s)",
+                rule_id,
+                generation,
+                getattr(sess, "ruleset_generation", 0),
+            )
+            return
+        ruleset = sess.ruleset
+        if ruleset is None:
+            return
+        existing = ruleset.rules
+        replaced = False
+        new_rules = []
+        for rule in existing:
+            if rule.id == rule_id:
+                replaced = True
+                try:
+                    new_rules.append(
+                        CompiledRule(
+                            id=rule.id,
+                            priority=rule.priority,
+                            enabled=rule.enabled,
+                            when=compiled["when"],
+                            then=compiled["then"],
+                            stop=compiled.get("stop", False),
+                        )
+                    )
+                except Exception:
+                    logger.exception("late patch for rule id=%s produced an invalid rule", rule_id)
+                    new_rules.append(rule)
+            else:
+                new_rules.append(rule)
+        if not replaced:
+            return
+        # Single non-awaiting block: swap the whole ruleset at once.
+        sess.ruleset = ruleset.model_copy(update={"rules": new_rules})
+        logger.info("late patch applied to rule id=%s (generation %s)", rule_id, generation)
+
+    return _patch
 
 
 async def _process_money_out(sess: Any, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -196,16 +261,26 @@ async def process(sess: Any, event: dict[str, Any]) -> tuple[int, dict[str, Any]
             sess.accounts = {a["account_id"]: a["customer_id"] for a in cfg["accounts"]}
             opening = {a["account_id"]: a["balance"] for a in cfg["accounts"]}
             sess.ledger = Ledger(opening, cfg["hold_capacity_per_hour"])
+            sess.ruleset_generation = _next_generation(sess)
             try:
-                sess.ruleset = await get_compiler().compile_ruleset(cfg["rules"])
+                sess.ruleset = await get_compiler().compile_ruleset(
+                    cfg["rules"],
+                    on_late=_late_patch_factory(sess),
+                    budget_s=BUDGET_SESSION_START_S,
+                )
             except Exception:
                 logger.exception("Total compilation failure on SESSION_START session=%s", sess.id)
                 sess.ruleset = _fallback_ruleset(cfg["rules"])
             return 200, dict(ACK_BODY)
 
         if ev_type == "RULES_UPDATE":
+            sess.ruleset_generation = _next_generation(sess)
             try:
-                sess.ruleset = await get_compiler().compile_ruleset(event["rules"])
+                sess.ruleset = await get_compiler().compile_ruleset(
+                    event["rules"],
+                    on_late=_late_patch_factory(sess),
+                    budget_s=BUDGET_RULES_UPDATE_S,
+                )
             except Exception:
                 logger.exception(
                     "Total compilation failure on RULES_UPDATE session=%s seq=%s; keeping old ruleset",

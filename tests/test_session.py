@@ -211,9 +211,17 @@ async def test_idempotency_after_rules_update_and_while_pending() -> None:
         orig_compiler = get_compiler()
 
         class SlowCompiler:
-            async def compile_ruleset(self, raw: dict[str, Any]) -> RulesetAST:
+            async def compile_ruleset(
+                self,
+                raw: dict[str, Any],
+                on_late: Any = None,
+                budget_s: float | None = None,
+            ) -> RulesetAST:
                 await asyncio.sleep(0.08)
                 return await HandwrittenCompiler().compile_ruleset(raw)
+
+            def prefetch(self, raw: dict[str, Any]) -> None:
+                return None
 
         set_compiler(SlowCompiler())
         try:
