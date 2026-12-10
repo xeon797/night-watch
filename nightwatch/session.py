@@ -60,7 +60,6 @@ class Session:
     history: History = field(default_factory=History)
     ledger: Ledger | None = None
     ruleset: RulesetAST | None = None
-    ruleset_generation: int = 0
     records: dict[int, Record] = field(default_factory=dict)
     proc_log: list[tuple[str, int]] = field(default_factory=list)
     ended: bool = False

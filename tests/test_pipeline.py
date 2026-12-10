@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from nightwatch.compiler import get_compiler, ruleset_from_compiled, set_compiler
+from nightwatch.compiler.gemini import GeminiError
 from nightwatch.pipeline import process
 from nightwatch.rules.ast import RulesetAST
 from nightwatch.session import Session
@@ -78,6 +79,48 @@ async def _make_session(
     finally:
         set_compiler(orig)
     return sess
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_quota_and_demand_compile_errors_never_return_http_500(status: int) -> None:
+    class FailingCompiler:
+        async def compile_ruleset(
+            self,
+            raw: dict[str, Any],
+            on_late: Any = None,
+            budget_s: float | None = None,
+        ) -> RulesetAST:
+            raise GeminiError(f"provider returned {status}", status=status)
+
+        def prefetch(self, raw: dict[str, Any]) -> None:
+            return None
+
+    ast_obj = ruleset_from_compiled("R-1", {"decision": "APPROVE", "reason": "NONE"}, [])
+    sess = await _make_session(ast_obj)
+    original = get_compiler()
+    set_compiler(FailingCompiler())
+    try:
+        code, body = await process(
+            sess,
+            {
+                "session_id": sess.id,
+                "seq": 2,
+                "type": "RULES_UPDATE",
+                "ts": _ts(1),
+                "received_at": _ts(1),
+                "rules": {
+                    "version": "R-2",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [],
+                },
+            },
+        )
+    finally:
+        set_compiler(original)
+    assert code == 200
+    assert body["decision"] == "ACK"
+    assert sess.ruleset is ast_obj
 
 
 def _transfer(seq: int, *, mins: int = 1, amt: int = 1000, rail: str = "NPSB", cp: str = "X-1", acct: str = "A-1") -> dict[str, Any]:

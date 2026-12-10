@@ -20,11 +20,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = ""
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+COOLDOWN_429_S = 30.0
+COOLDOWN_503_S = 2.0
 
 #: Errors that mean "this model will never work" - skip it for the rest of
 #: the process rather than burning the budget on it.
@@ -126,25 +131,32 @@ def parse_model_json(text: str) -> dict[str, Any]:
 class TokenBucket:
     """A simple async token bucket limiting requests per minute."""
 
-    def __init__(self, rpm: int) -> None:
+    def __init__(self, rpm: int, capacity: int | None = None) -> None:
         self.rpm = max(1, rpm)
-        self._tokens = float(self.rpm)
+        self.capacity = max(1, min(self.rpm, capacity if capacity is not None else self.rpm))
+        self._tokens = float(self.capacity)
         self._updated = time.monotonic()
         self._lock = asyncio.Lock()
 
-    async def acquire(self) -> None:
-        """Wait until a token is available."""
+    async def acquire(self, deadline: float | None = None) -> None:
+        """Wait for a token without crossing an optional monotonic deadline."""
         while True:
             async with self._lock:
                 now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    raise GeminiError("compile budget exhausted while waiting for request rate limit")
                 elapsed = now - self._updated
                 self._updated = now
-                self._tokens = min(float(self.rpm), self._tokens + elapsed * (self.rpm / 60.0))
+                self._tokens = min(
+                    float(self.capacity), self._tokens + elapsed * (self.rpm / 60.0)
+                )
                 if self._tokens >= 1.0:
                     self._tokens -= 1.0
                     return
                 deficit = 1.0 - self._tokens
                 wait_s = deficit * (60.0 / self.rpm)
+                if deadline is not None:
+                    wait_s = min(wait_s, deadline - now)
             await asyncio.sleep(min(wait_s, 5.0))
 
 
@@ -163,10 +175,10 @@ class GeminiClient:
     ) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
         raw_models = models if models is not None else _models_from_env()
-        self.models: list[str] = [m.strip() for m in raw_models if m.strip()] or [DEFAULT_MODEL]
-        rpm_value = rpm if rpm is not None else _int_env("GEMINI_RPM", 10)
-        conc_value = concurrency if concurrency is not None else _int_env("GEMINI_CONCURRENCY", 4)
-        self.bucket = TokenBucket(rpm_value)
+        self.models: list[str] = [m.strip() for m in raw_models if m.strip()]
+        conc_value = concurrency if concurrency is not None else _int_env("GEMINI_CONCURRENCY", 2)
+        rpm_value = rpm if rpm is not None else _int_env("GEMINI_RPM", 5)
+        self.bucket = TokenBucket(rpm_value, capacity=max(1, conc_value))
         self.semaphore = asyncio.Semaphore(max(1, conc_value))
         self.thinking_budget = (
             thinking_budget if thinking_budget is not None else _int_env("GEMINI_THINKING_BUDGET", 0) or None
@@ -177,6 +189,7 @@ class GeminiClient:
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
         )
         self._invalid_models: set[str] = set()
+        self._model_cooldowns: dict[str, float] = {}
         self._warned_missing_key = False
 
     @property
@@ -186,8 +199,14 @@ class GeminiClient:
 
     @property
     def usable_models(self) -> list[str]:
-        """Models that have not been marked invalid."""
-        return [m for m in self.models if m not in self._invalid_models]
+        """Models that are neither invalid nor in a quota/demand cooldown."""
+        now = time.monotonic()
+        return [
+            model
+            for model in self.models
+            if model not in self._invalid_models
+            and self._model_cooldowns.get(model, 0.0) <= now
+        ]
 
     def mark_invalid_model(self, model: str) -> None:
         """Remember that a model name is bad (log loudly, once)."""
@@ -224,37 +243,59 @@ class GeminiClient:
         payload = self._build_payload(system_prompt, user_prompt)
         url = f"{GEMINI_BASE_URL}/{model}:generateContent"
 
-        await self.bucket.acquire()
-        async with self.semaphore:
-            remaining = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise GeminiError("compile budget exhausted before the call")
+
+        async def _request() -> tuple[httpx.Response, int]:
+            await self.bucket.acquire(deadline)
+            async with self.semaphore:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
                     raise GeminiError("compile budget exhausted before the call")
-            started = time.monotonic()
-            try:
-                response = await self._client.post(
-                    url,
-                    headers={
-                        "x-goog-api-key": self.api_key,
-                        "content-type": "application/json",
-                    },
-                    json=payload,
-                    timeout=httpx.Timeout(
-                        connect=2.0,
-                        read=max(0.1, remaining or 30.0),
-                        write=10.0,
-                        pool=2.0,
-                    ),
-                )
-            except httpx.TimeoutException as exc:
-                raise GeminiError(f"model call timed out: {exc}") from None
-            except httpx.HTTPError as exc:
-                raise GeminiError(f"model call failed: {exc}") from None
-            latency_ms = int((time.monotonic() - started) * 1000)
+                started = time.monotonic()
+                try:
+                    response = await self._client.post(
+                        url,
+                        headers={
+                            "x-goog-api-key": self.api_key,
+                            "content-type": "application/json",
+                        },
+                        json=payload,
+                        timeout=httpx.Timeout(
+                            connect=min(2.0, left) if left is not None else 2.0,
+                            read=max(0.01, left) if left is not None else 30.0,
+                            write=max(0.01, left) if left is not None else 10.0,
+                            pool=max(0.01, left) if left is not None else 2.0,
+                        ),
+                    )
+                except httpx.TimeoutException as exc:
+                    raise GeminiError(f"model call timed out: {exc}") from None
+                except httpx.HTTPError as exc:
+                    raise GeminiError(f"model call failed: {exc}") from None
+                return response, int((time.monotonic() - started) * 1000)
+
+        try:
+            if remaining is None:
+                response, latency_ms = await _request()
+            else:
+                async with asyncio.timeout(remaining):
+                    response, latency_ms = await _request()
+        except TimeoutError:
+            raise GeminiError("compile budget exhausted during the model call") from None
 
         if response.status_code != 200:
-            raise self._error_for(response, model)
+            error = self._error_for(response, model)
+            if response.status_code in (429, 503):
+                cooldown = COOLDOWN_429_S if response.status_code == 429 else COOLDOWN_503_S
+                self._model_cooldowns[model] = time.monotonic() + cooldown
+                logger.warning(
+                    "Gemini model %s cooled down for %.0fs after HTTP %s",
+                    model,
+                    cooldown,
+                    response.status_code,
+                )
+            raise error
 
         try:
             data = response.json()
@@ -332,7 +373,9 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
 
 
 def _models_from_env() -> list[str]:
-    raw = os.environ.get("GEMINI_MODELS") or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+    raw = os.environ.get("GEMINI_MODELS", "").strip()
+    if not raw:
+        raw = os.environ.get("GEMINI_MODEL", "").strip()
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 

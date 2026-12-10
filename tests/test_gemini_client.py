@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from nightwatch.compiler.gemini import (
     GeminiClient,
     GeminiError,
     TokenBucket,
+    _models_from_env,
     parse_model_json,
 )
 
@@ -117,6 +119,21 @@ async def test_429_with_no_retry_hint() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_quota_and_demand_errors_cool_down_the_model(status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"message": "unavailable"}})
+
+    client = _client(handler)
+    with pytest.raises(GeminiError) as excinfo:
+        await client.generate_json("S", "U", model="model-a")
+    await client.aclose()
+    assert excinfo.value.status == status
+    assert "model-a" not in client.usable_models
+    assert "model-b" in client.usable_models
+
+
+@pytest.mark.anyio
 async def test_invalid_model_is_marked_and_skipped() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -179,6 +196,24 @@ async def test_expired_deadline_fails_before_the_call() -> None:
     assert calls["n"] == 0
 
 
+@pytest.mark.anyio
+async def test_token_bucket_wait_is_bounded_by_the_compile_deadline() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json=_ok_body('{"rules": []}'))
+
+    client = _client(handler, rpm=1, concurrency=1)
+    await client.bucket.acquire()
+    with pytest.raises(GeminiError, match="budget exhausted"):
+        await client.generate_json(
+            "S", "U", model="model-a", deadline=time.monotonic() + 0.02
+        )
+    await client.aclose()
+    assert calls["n"] == 0
+
+
 def test_parse_model_json_handles_fences_and_prose() -> None:
     assert parse_model_json('{"a": 1}') == {"a": 1}
     assert parse_model_json('```json\n{"a": 1}\n```') == {"a": 1}
@@ -197,7 +232,7 @@ def test_parse_model_json_rejects_garbage() -> None:
 
 @pytest.mark.anyio
 async def test_token_bucket_limits_the_rate() -> None:
-    bucket = TokenBucket(rpm=600)  # 10 per second
+    bucket = TokenBucket(rpm=600, capacity=10)  # 10 per second
     import time
 
     start = time.monotonic()
@@ -206,3 +241,22 @@ async def test_token_bucket_limits_the_rate() -> None:
     elapsed = time.monotonic() - start
     # 10 tokens are available immediately at 600 rpm.
     assert elapsed < 0.5
+
+
+@pytest.mark.anyio
+async def test_client_token_bucket_burst_is_bounded_by_concurrency() -> None:
+    client = _client(lambda request: httpx.Response(200), rpm=60, concurrency=2)
+    assert client.bucket.capacity == 2
+    await client.aclose()
+
+
+def test_model_list_falls_back_to_singular_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_MODELS", "  ")
+    monkeypatch.setenv("GEMINI_MODEL", "fallback-a")
+    assert _models_from_env() == ["fallback-a"]
+
+
+def test_plural_model_env_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_MODELS", "primary-a,primary-b")
+    monkeypatch.setenv("GEMINI_MODEL", "fallback-a")
+    assert _models_from_env() == ["primary-a", "primary-b"]

@@ -110,11 +110,11 @@ families.
 |---|---|---|
 | `tests/test_verify.py` | verifier behaviour | pass |
 | `tests/test_gemini_client.py` | REST shape, retries, budget, fence stripping | pass |
-| `tests/test_gemini_compiler.py` | cache, single-flight, retry, hedging, budget, late patch, fallback | pass |
+| `tests/test_gemini_compiler.py` | cache, single-flight, retry, hedging, hard budget, fallback | pass |
 | `tests/test_gold_roundtrip.py` | gold set honesty, desk speaker determinism | pass |
 | `tests/test_night0_gemini.py` | Night 0 through the Gemini path; timing under 8 s | pass |
 | `tests/test_fallback_parser.py` | the pattern fallback | pass |
-| **Whole suite** | **317** | **pass** |
+| **Whole suite** | Run `pytest` for the current count | — |
 
 `ruff check .` → **All checks passed!**
 
@@ -125,16 +125,14 @@ families.
 The HTTP budget is 8 s per request. These are measured offline with a scripted
 fake client whose delay is the compile latency:
 
-| Scenario | Budget | Measured | Result |
+| Scenario | Budget | Expected result |
 |---|---|---|---|
-| `RULES_UPDATE` behind a 1.5 s gap, compile takes 3.9 s | 8 s | under 8 s | pass |
-| Compile takes 6 s (budget 4 s expires) | 8 s | under 8 s, placeholders first, late patch after | pass |
-| A late patch for a superseded generation | — | dropped | pass |
+| `RULES_UPDATE` behind a 1.5 s gap, compile takes 3.9 s | 8 s HTTP timeout | Return within the 3.5 s compile budget; use deterministic fallback if the model misses it |
+| Compile takes longer than the event budget | 4.5 s / 3.5 s | Bound/cancel provider work; return deterministic fallback or a placeholder, with no late patch |
 
-The third case is the one that would silently corrupt a session: the compile
-outlives the budget, so it is delivered as a *late* patch, and by then a newer
-ruleset has been installed. The generation token (`sess.ruleset_generation`,
-D18) drops the stale patch.
+The compile deadline takes precedence over late completion (D18, D25). A
+provider request that misses the budget cannot continue in the background or
+mutate a later session ruleset.
 
 ---
 
@@ -144,8 +142,9 @@ D18) drops the stale patch.
 
 1. **Persistent cache** — keyed on `sha256(PROMPT_VERSION + "\n" + NFC(text))`
    (D16). Only *verified* model output is cached.
-2. **Gemini model chain** — retry with verifier feedback, then the next model,
-   then hedging.
+2. **Gemini model chain** — retry with verifier feedback; fail over for
+   ordinary model errors and hedge only inside the remaining deadline. HTTP
+   429/503 errors skip further provider attempts and go directly to fallback.
 3. **Deterministic pattern fallback** — D22, the last resort.
 4. **Never-matching placeholder** — the rule keeps its `id`, `priority` and
    `enabled` but can never fire.

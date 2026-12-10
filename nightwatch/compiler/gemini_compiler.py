@@ -1,10 +1,10 @@
-"""Gemini-backed rule compiler with caching, single-flight, budgeting and late patching.
+"""Gemini-backed rule compiler with caching, single-flight and hard budgets.
 
 Implements D15-D21:
   D15 auto mode: cache -> Gemini chain -> pattern fallback -> placeholder
   D16 the unit of work is one rule text; key = sha256(PROMPT_VERSION + text)
-  D17 compile budget (5.0 s SESSION_START, 4.0 s RULES_UPDATE)
-  D18 late patch into a session's ruleset, guarded by a generation token
+  D17 compile budget (4.5 s SESSION_START, 3.5 s RULES_UPDATE)
+  D18 no provider work or late patch past the compile deadline
   D19 prefetch starts compiles as soon as a RULES_UPDATE is buffered
   D20 the model's output is a candidate; deterministic verifiers decide
   D21 unknown concepts become `unknown.<slug>` leaves
@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import unicodedata
@@ -43,10 +44,26 @@ logger = logging.getLogger(__name__)
 DEFAULT_CACHE_PATH = ".cache/compiled.jsonl"
 MAX_RULES_PER_CHUNK = 3
 HEDGE_AFTER_S = 2.0
+FALLBACK_RESERVE_S = 0.1  # PS §12: leave time to return deterministic fallback before the deadline.
 
-#: Compile budgets per event type (D17).
-BUDGET_SESSION_START_S = 5.0
-BUDGET_RULES_UPDATE_S = 4.0
+#: Compile budgets per event type; env overrides are clamped to these hard caps (D23).
+def _budget_env(name: str, cap: float) -> float:
+    raw = os.environ.get(name) or os.environ.get("COMPILE_BUDGET_S")
+    if not raw:
+        return cap
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid %s value; using %.1fs", name, cap)
+        return cap
+    if not math.isfinite(value):
+        logger.warning("Invalid %s value; using %.1fs", name, cap)
+        return cap
+    return max(0.0, min(value, cap))
+
+
+BUDGET_SESSION_START_S = _budget_env("COMPILE_BUDGET_SESSION_START_S", 4.5)
+BUDGET_RULES_UPDATE_S = _budget_env("COMPILE_BUDGET_RULES_UPDATE_S", 3.5)
 
 
 def cache_key(text: str) -> str:
@@ -143,7 +160,8 @@ class GeminiCompiler:
         self._inflight: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
         #: strong references to background tasks we must not garbage-collect
         self._background: set[asyncio.Task[Any]] = set()
-        self._load_cache()
+        if self.use_cache:
+            self._load_cache()
 
     # -- cache ------------------------------------------------------------
 
@@ -186,14 +204,22 @@ class GeminiCompiler:
 
     def seed_cache(self, entries: dict[str, dict[str, Any]]) -> None:
         """Pre-seed the cache (used for the three Night 0 texts, D15)."""
+        if not self.use_cache:
+            return
         for key, compiled in entries.items():
-            self._cache.setdefault(key, compiled)
+            if key not in self._cache:
+                self._cache[key] = compiled
+                self._write_cache(key, compiled)
 
     # -- single-flight ----------------------------------------------------
 
-    async def _compile_one(self, rule_id: str, text: str, key: str) -> dict[str, Any] | None:
+    async def _compile_one(
+        self, rule_id: str, text: str, key: str, deadline: float | None = None
+    ) -> dict[str, Any] | None:
         """Compile one rule text. Returns the compiled dict, or None on failure."""
-        cached = self._cache.get(key)
+        if deadline is None:
+            deadline = time.monotonic() + BUDGET_SESSION_START_S
+        cached = self._cache.get(key) if self.use_cache else None
         if cached is not None:
             self.stats.cache_hits += 1
             logger.info(
@@ -203,19 +229,19 @@ class GeminiCompiler:
 
         self.stats.cache_misses += 1
         models = self.client.usable_models
-        if not models:
-            logger.error("No usable Gemini model is available for rule id=%s", rule_id)
-            return None
-        if not self.client.available:
+        if not models or not self.client.available:
             logger.warning(
-                "GEMINI_API_KEY is not set; rule id=%s cannot be compiled by Gemini", rule_id
+                "Gemini unavailable for rule id=%s; trying deterministic fallback",
+                rule_id,
             )
-            return None
-
-        deadline = time.monotonic() + max(self.hedge_after_s * 2.5, 6.0)
+            return self._pattern_fallback(rule_id, text, key)
         best: tuple[dict[str, Any], VerifyReport] | None = None
 
         for attempt in range(self.max_retries + 1):
+            provider_deadline = deadline - FALLBACK_RESERVE_S
+            remaining = provider_deadline - time.monotonic()
+            if remaining <= 0:
+                break
             if attempt > 0:
                 self.stats.retries += 1
             prompt = (
@@ -223,15 +249,30 @@ class GeminiCompiler:
                 if attempt == 0
                 else build_retry_prompt(rule_id, text, list(best[1].errors) if best else [])
             )
-            candidate = await self._call_chain(rule_id, prompt, deadline)
+            try:
+                async with asyncio.timeout(remaining):
+                    candidate = await self._call_chain(rule_id, prompt, provider_deadline)
+            except TimeoutError:
+                self.stats.model_errors += 1
+                logger.warning(
+                    "compile budget expired for rule id=%s; using deterministic fallback",
+                    rule_id,
+                )
+                break
+            except GeminiError as exc:
+                if exc.status in (429, 503) or "budget exhausted" in str(exc) or "timed out" in str(exc):
+                    break
+                logger.warning("compile chain failed for rule id=%s: %s", rule_id, exc)
+                break
             if candidate is None:
                 continue
             report = verify(text, candidate)
             if best is None or len(report.errors) < len(best[1].errors):
                 best = (candidate, report)
             if report.ok:
-                self._cache[key] = report.fixed
-                self._write_cache(key, report.fixed)
+                if self.use_cache:
+                    self._cache[key] = report.fixed
+                    self._write_cache(key, report.fixed)
                 self._log_rule(rule_id, key, models[0], report, attempts=attempt + 1, cache_hit=False)
                 return report.fixed
             logger.info(
@@ -335,6 +376,12 @@ class GeminiCompiler:
                 self.stats.per_model_errors.get(primary, 0) + 1
             )
             logger.warning("Gemini call failed for rule id=%s model=%s: %s", rule_id, primary, exc)
+            if (
+                exc.status in (429, 503)
+                or "budget exhausted" in str(exc)
+                or "timed out" in str(exc)
+            ):
+                raise
             if exc.invalid_model:
                 models = self.client.usable_models
             if not models:
@@ -352,7 +399,8 @@ class GeminiCompiler:
 
         # Hedging: if a second model exists, race it while the primary's
         # retry is pending. Only worthwhile when the primary is slow.
-        if len(models) > 1 and (time.monotonic() - started) < self.hedge_after_s:
+        remaining = deadline - time.monotonic()
+        if len(models) > 1 and remaining > 0.1 and (time.monotonic() - started) < self.hedge_after_s:
             self.stats.hedges += 1
             secondary = models[1]
             hedge_task = asyncio.create_task(
@@ -361,11 +409,19 @@ class GeminiCompiler:
                 )
             )
             try:
-                hedge_result = await asyncio.wait_for(hedge_task, timeout=self.hedge_after_s)
-            except (TimeoutError, GeminiError):
+                hedge_result = await asyncio.wait_for(
+                    hedge_task, timeout=min(self.hedge_after_s, remaining)
+                )
+            except TimeoutError:
                 hedge_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await hedge_task
+            except GeminiError as exc:
+                hedge_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await hedge_task
+                if exc.status in (429, 503):
+                    raise
             else:
                 self.stats.record_latency(hedge_result.latency_ms)
                 hedge_candidate = self._extract_rule(hedge_result.text, rule_id)
@@ -392,6 +448,14 @@ class GeminiCompiler:
                 logger.warning(
                     "Gemini fallback failed for rule id=%s model=%s: %s", rule_id, model, exc
                 )
+                if (
+                    exc.status in (429, 503)
+                    or "budget exhausted" in str(exc)
+                    or "timed out" in str(exc)
+                ):
+                    if exc.status in (429, 503):
+                        raise
+                    return None
                 continue
             self.stats.record_latency(result.latency_ms)
             candidate = self._extract_rule(result.text, rule_id)
@@ -462,6 +526,7 @@ class GeminiCompiler:
     def prefetch(self, raw_rules: dict[str, Any]) -> None:
         """Start compiling every enabled rule text without awaiting (D19)."""
         try:
+            deadline = time.monotonic() + BUDGET_RULES_UPDATE_S
             for rule in raw_rules.get("rules", []):
                 if not isinstance(rule, dict):
                     continue
@@ -471,18 +536,20 @@ class GeminiCompiler:
                 rule_id = rule.get("id")
                 if not isinstance(text, str) or not isinstance(rule_id, str):
                     continue
-                self._start_task(rule_id, text, cache_key(text))
+                key = cache_key(text)
+                if not self.use_cache or self._cache.get(key) is None:
+                    self._start_task(rule_id, text, key, deadline)
         except Exception:
             logger.exception("prefetch failed")
 
     def _start_task(
-        self, rule_id: str, text: str, key: str
+        self, rule_id: str, text: str, key: str, deadline: float
     ) -> asyncio.Task[dict[str, Any] | None]:
         """Start (or reuse) the single-flight compile task for one rule text."""
         existing = self._inflight.get(key)
         if existing is not None:
             return existing
-        task = asyncio.create_task(self._compile_one(rule_id, text, key))
+        task = asyncio.create_task(self._compile_one(rule_id, text, key, deadline))
         self._inflight[key] = task
 
         def _done(t: asyncio.Task[dict[str, Any] | None]) -> None:
@@ -509,12 +576,13 @@ class GeminiCompiler:
         """Compile a whole ruleset.
 
         Rules that miss the budget become never-matching placeholders (D17);
-        their compile tasks keep running and call `on_late` when they finish
-        with a verified result (D18).
+        Gemini calls, retries, and hedges stop before the deadline so the
+        deterministic fallback can finish within the remaining budget (D18).
         """
         version = raw.get("version", "unknown")
         default = raw.get("default") or {"decision": "APPROVE", "reason": "NONE"}
         budget = budget_s if budget_s is not None else BUDGET_SESSION_START_S
+        budget = max(0.0, min(budget, BUDGET_SESSION_START_S))
         deadline = time.monotonic() + budget
 
         rules = raw.get("rules", [])
@@ -541,13 +609,13 @@ class GeminiCompiler:
                 continue
 
             key = cache_key(text)
-            cached = self._cache.get(key)
+            cached = self._cache.get(key) if self.use_cache else None
             if cached is not None:
                 self.stats.cache_hits += 1
                 compiled_rules.append({**meta, **cached})
                 continue
 
-            task = self._start_task(meta["id"], text, key)
+            task = self._start_task(meta["id"], text, key, deadline)
             pending.append((meta, task))
 
         if pending:
@@ -567,11 +635,9 @@ class GeminiCompiler:
                     self.stats.placeholders += 1
             for task in not_done:
                 meta = by_task[task]
-                # Budget expired: placeholder now, patch later (D18).
+                # PS §12: never patch a session after its bounded compile wait.
                 compiled_rules.append(placeholder_compiled_rule(meta))
                 self.stats.placeholders += 1
-                if on_late is not None:
-                    self._register_late_patch(task, meta, on_late)
 
         compiled_rules.sort(key=lambda r: (r.get("priority", 0), str(r.get("id", ""))))
         try:
@@ -583,38 +649,6 @@ class GeminiCompiler:
                 default,
                 [placeholder_compiled_rule({"id": "fallback", "priority": 0, "enabled": True})],
             )
-
-    def _register_late_patch(
-        self,
-        task: asyncio.Task[dict[str, Any] | None],
-        meta: dict[str, Any],
-        on_late: Callable[[str, dict[str, Any]], None],
-    ) -> None:
-        """Patch a late-finishing compile into the session's ruleset (D18)."""
-
-        async def _waiter() -> None:
-            try:
-                result = await task
-            except asyncio.CancelledError:
-                raise
-            except (GeminiError, ValueError, TypeError, KeyError) as exc:
-                logger.warning("late compile for rule id=%s failed: %s", meta["id"], exc)
-                return
-            if result is None:
-                return
-            self.stats.late_patches += 1
-            logger.info(
-                "late patch applying rule id=%s (compiled after the budget expired)",
-                meta["id"],
-            )
-            try:
-                on_late(str(meta["id"]), result)
-            except Exception:
-                logger.exception("late patch callback failed for rule id=%s", meta["id"])
-
-        waiter = asyncio.create_task(_waiter())
-        self._background.add(waiter)
-        waiter.add_done_callback(self._background.discard)
 
     async def compile_chunk(
         self, rules: list[tuple[str, str]], deadline: float

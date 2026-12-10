@@ -2,7 +2,7 @@
 
 The Gemini path is exercised with a scripted fake client that returns the
 RL §1.7 JSON, so the test is offline and deterministic but still goes through
-the real compiler: cache, verification, budget, late patching.
+the real compiler: cache, verification, budget, and deterministic fallback.
 
 The timing tests cover PS §6.2: a RULES_UPDATE held behind a gap plus a slow
 compile must still answer inside the 8 s HTTP budget.
@@ -274,7 +274,7 @@ async def test_rules_update_behind_a_gap_with_a_slow_compile_answers_in_time(
 
 
 @pytest.mark.anyio
-async def test_a_very_slow_compile_answers_with_placeholders_then_late_patches(
+async def test_a_very_slow_compile_uses_fallback_without_late_patching(
     tmp_path: Path,
 ) -> None:
     """A 6 s compile must answer under 8 s with placeholders, then patch later."""
@@ -300,15 +300,11 @@ async def test_a_very_slow_compile_answers_with_placeholders_then_late_patches(
         assert status == 200
         assert body["decision"] == "ACK"
 
-        # The RULES_UPDATE budget (4 s) expired: the rules are placeholders.
-        assert all(r.when.model_dump().get("any") == [] for r in sess.ruleset.rules)
-
-        # The compile finishes later and patches the session in place.
-        await asyncio.sleep(2.5)
         patched = sess.ruleset.rules
         assert any(
             r.id == "R-ATO-03" and r.then.decision == "HOLD" for r in patched
         ), [r.id for r in patched]
+        assert compiler.stats.late_patches == 0
     finally:
         restore()
 
@@ -316,12 +312,10 @@ async def test_a_very_slow_compile_answers_with_placeholders_then_late_patches(
 
 
 @pytest.mark.anyio
-async def test_a_stale_late_patch_is_ignored(tmp_path: Path) -> None:
-    """A patch that lands after a newer ruleset was installed is dropped (D18).
-
-    The compile must outlast the RULES_UPDATE budget (4 s) so that it is
-    delivered as a *late* patch rather than in the initial answer.
-    """
+async def test_a_slow_rule_uses_fallback_before_deadline_without_late_patch(
+    tmp_path: Path,
+) -> None:
+    """The provider request is bounded; a readable rule finishes deterministically."""
     client = ScriptedGemini(delay_s=4.5)
     compiler = _compiler(client, tmp_path)
 
@@ -366,22 +360,12 @@ async def test_a_stale_late_patch_is_ignored(tmp_path: Path) -> None:
 
         task = asyncio.create_task(do_slow())
         await asyncio.sleep(0.1)
-        # A newer ruleset replaces it: the generation token moves on, so the
-        # late patch for the old generation must be dropped.
-        sess.ruleset_generation += 1
         await task
 
-        # Sanity: the budget expired, so R-SLOW is still a placeholder.
         assert any(
-            r.id == "R-SLOW" and r.when.model_dump().get("any") == []
+            r.id == "R-SLOW" and r.then.reason == "CARD_TESTING"
             for r in sess.ruleset.rules
         ), [r.model_dump() for r in sess.ruleset.rules]
-
-        # The compile lands after the generation moved on: the patch is dropped.
-        await asyncio.sleep(5.0)
-        assert not any(
-            r.id == "R-SLOW" and r.when.model_dump().get("any") != []
-            for r in sess.ruleset.rules
-        ), [r.model_dump() for r in sess.ruleset.rules]
+        assert compiler.stats.late_patches == 0
     finally:
         restore()
