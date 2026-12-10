@@ -310,12 +310,12 @@ def check_quoted(text: str, ast: Any) -> list[str]:
     quoted = extract_quoted(text)
     ast_values = _ast_values(ast)
     ast_strings = [v for v in ast_values if isinstance(v, str)]
-    quoted_normalized = {unicodedata.normalize("NFC", q).lower() for q in quoted}
+    quoted_normalized = {unicodedata.normalize("NFC", q).casefold() for q in quoted}
     contains_any_values = _contains_any_values(ast)
 
     errors: list[str] = []
     for q in dict.fromkeys(quoted):
-        normalized = unicodedata.normalize("NFC", q).lower()
+        normalized = unicodedata.normalize("NFC", q).casefold()
         if q not in ast_strings and normalized not in contains_any_values:
             errors.append(f'the quoted text "{q}" does not appear as a value in the compiled rule')
 
@@ -323,8 +323,8 @@ def check_quoted(text: str, ast: Any) -> list[str]:
         if s in quoted:
             continue
         if (
-            unicodedata.normalize("NFC", s).lower() in quoted_normalized
-            and unicodedata.normalize("NFC", s).lower() in contains_any_values
+            unicodedata.normalize("NFC", s).casefold() in quoted_normalized
+            and unicodedata.normalize("NFC", s).casefold() in contains_any_values
         ):
             continue
         if s in _ENUM_STRING_VALUES:
@@ -345,7 +345,7 @@ def _contains_any_values(ast: Any) -> set[str]:
             return
         if node.get("op") == "contains_any" and isinstance(node.get("value"), list):
             out.update(
-                unicodedata.normalize("NFC", value).lower()
+                unicodedata.normalize("NFC", value).casefold()
                 for value in node["value"]
                 if isinstance(value, str)
             )
@@ -566,6 +566,10 @@ def check_types(ast: Any, text: str) -> list[str]:
                 return
 
             if op in ("gt", "gte", "lt", "lte"):
+                if declared != "int":
+                    errors.append(
+                        f"operator {op!r} needs a numeric fact, but {fact!r} is {declared}"
+                    )
                 if not (isinstance(value, int) and not isinstance(value, bool)):
                     errors.append(
                         f"operator {op!r} needs an integer value, got "

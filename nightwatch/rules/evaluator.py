@@ -94,10 +94,10 @@ def _eval_leaf(fact_val: Any, op: str, target: Any) -> bool:
             return False
         if not target:
             return False
-        fact_norm = unicodedata.normalize("NFC", fact_val).lower()
+        fact_norm = unicodedata.normalize("NFC", fact_val).casefold()
         for elem in target:
             if isinstance(elem, str):
-                elem_norm = unicodedata.normalize("NFC", elem).lower()
+                elem_norm = unicodedata.normalize("NFC", elem).casefold()
                 if elem_norm in fact_norm:
                     return True
         return False

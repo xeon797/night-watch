@@ -27,7 +27,7 @@ from nightwatch.rules.keywords import (
 )
 
 #: Bump on any change to the prompt text (part of the cache key, D16).
-PROMPT_VERSION = "p3-v2"
+PROMPT_VERSION = "p3-v3"
 
 _OUTGOING_PHRASE = (
     "outgoing payments (transfers, MFS cash-outs, card payments or bill payments)"
@@ -337,7 +337,7 @@ Evaluation semantics you must respect when you choose values:
   right.
 - `in` and `not_in` take a list. Elements of different types are never equal.
 - `contains_any` takes a list of strings; the fact must be a string; matching
-  applies Unicode NFC normalization and lowercase to BOTH the fact and each
+  applies Unicode NFC normalization and case folding to BOTH the fact and each
   list element before substring checks, regardless of phrasing.
 - `is_missing` is true exactly when the fact is missing or null.
 - For EVERY operator except `is_missing`, a missing, null or wrong-typed fact

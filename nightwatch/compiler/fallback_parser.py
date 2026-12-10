@@ -741,8 +741,9 @@ class PatternParser:
             return ParsedLeaf(fact, "is_missing", None)
 
         # RL §1.7 list search is spoken without an "is" before "contains".
+        # RL §1.4: case-insensitivity is semantic, not conditional on wording.
         contains_any = re.match(
-            r"^contains any of these, ignoring case:\s*(.*)$", rest
+            r"^contains any of these(?:, ignoring case)?:\s*(.*)$", rest
         )
         if contains_any is not None:
             if not contains_any.group(1).strip():
@@ -825,7 +826,7 @@ class PatternParser:
             return ParsedLeaf(fact, "not_in", list(items))
 
         # "contains any of these, ignoring case: a, b"
-        m = re.match(r"^contains any of these, ignoring case:\s*(.+)$", operand)
+        m = re.match(r"^contains any of these(?:, ignoring case)?:\s*(.+)$", operand)
         if m:
             items = [part.strip().strip('"') for part in _split_list(m.group(1))]
             if not all(items):

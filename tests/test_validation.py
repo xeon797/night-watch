@@ -122,6 +122,69 @@ VALID_EVENTS: dict[str, dict[str, Any]] = {
     },
 }
 
+REQUIRED_PATHS: dict[str, tuple[str, ...]] = {
+    "SESSION_START": (
+        "config", "config.night_start", "config.night_end",
+        "config.hold_capacity_per_hour", "config.gap_timeout_ms", "config.accounts",
+        "config.accounts.0.account_id", "config.accounts.0.customer_id",
+        "config.accounts.0.balance", "config.rules",
+    ),
+    "SESSION_END": (),
+    "RULES_UPDATE": ("rules",),
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "SIM_SWAP": ("customer",),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "BENEFICIARY_ADD": (
+        "customer", "beneficiary", "beneficiary.account_id", "beneficiary.bank",
+        "beneficiary.name",
+    ),
+    "TRANSFER": (
+        "customer", "account_id", "amount", "rail", "device_id", "geo",
+        "counterparty", "counterparty.account_id", "counterparty.bank",
+        "counterparty.name", "counterparty.first_seen",
+    ),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo"),
+    "CARD_TXN": (
+        "customer", "account_id", "amount", "card_id", "merchant",
+        "merchant.id", "merchant.category", "merchant.country", "entry_mode",
+    ),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+}
+_CUSTOMER_REQUIRED = (
+    "customer.id", "customer.segment", "customer.age_band",
+    "customer.account_age_days", "customer.last_active_days",
+    "customer.avg_monthly_out", "customer.home_geo",
+)
+
+
+def _path_parent(obj: dict[str, Any], path: str) -> tuple[Any, str | int]:
+    parts = path.split(".")
+    current: Any = obj
+    for part in parts[:-1]:
+        current = current[int(part)] if isinstance(current, list) else current[part]
+    last: str | int = int(parts[-1]) if isinstance(current, list) else parts[-1]
+    return current, last
+
+
+def _wrong_json_type(value: Any) -> Any:
+    if value is None:
+        return []
+    if isinstance(value, bool):
+        return 1
+    if isinstance(value, int):
+        return "wrong-type"
+    if isinstance(value, str):
+        return 1
+    if isinstance(value, list):
+        return {}
+    if isinstance(value, dict):
+        return []
+    raise AssertionError(f"no wrong-type mutation defined for {value!r}")
+
 
 @pytest.mark.parametrize("ev_type", sorted(VALID_EVENTS.keys()))
 def test_valid_event_all_types(ev_type: str) -> None:
@@ -178,6 +241,32 @@ def test_missing_and_null_required_field_per_type(ev_type: str, missing_key: str
     ev_null = copy.deepcopy(VALID_EVENTS[ev_type])
     ev_null[missing_key] = None
     assert validate(ev_null) == ValidationError(400, "MISSING_FIELD")
+
+
+@pytest.mark.parametrize("ev_type", sorted(VALID_EVENTS))
+def test_each_required_field_has_exact_validation_error(ev_type: str) -> None:
+    paths = ("session_id", "seq", "type", "ts", "received_at", *REQUIRED_PATHS[ev_type])
+    if "customer" in VALID_EVENTS[ev_type]:
+        paths += _CUSTOMER_REQUIRED
+
+    for path in paths:
+        original = copy.deepcopy(VALID_EVENTS[ev_type])
+        parent, key = _path_parent(original, path)
+        del parent[key]
+        assert validate(original) == ValidationError(400, "MISSING_FIELD"), (ev_type, path, "absent")
+
+        original = copy.deepcopy(VALID_EVENTS[ev_type])
+        parent, key = _path_parent(original, path)
+        parent[key] = None
+        if path == "counterparty.first_seen":
+            assert isinstance(validate(original), dict), (ev_type, path, "null")
+        else:
+            assert validate(original) == ValidationError(400, "MISSING_FIELD"), (ev_type, path, "null")
+
+        original = copy.deepcopy(VALID_EVENTS[ev_type])
+        parent, key = _path_parent(original, path)
+        parent[key] = _wrong_json_type(parent[key])
+        assert validate(original) == ValidationError(400, "INVALID_FIELD"), (ev_type, path, "wrong type")
 
 
 def test_optional_memo_and_first_seen_null() -> None:

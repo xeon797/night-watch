@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from nightwatch.history import History
 from nightwatch.rules.ast import (
     AllCondition,
     AnyCondition,
@@ -12,6 +13,7 @@ from nightwatch.rules.ast import (
     RulesetAST,
 )
 from nightwatch.rules.evaluator import eval_condition, evaluate
+from nightwatch.rules.facts import FactContext
 
 
 def _leaf(fact: str, op: str, value=None) -> LeafCondition:
@@ -27,6 +29,7 @@ def _leaf(fact: str, op: str, value=None) -> LeafCondition:
         ("eq", 10, None, False),
         ("eq", 10, True, False),  # bool is NOT int
         ("eq", True, 1, False),
+        ("neq", 1, True, False),  # mismatched JSON types never satisfy neq
         ("eq", "BD", "bd", False),  # case-sensitive
         ("eq", "BD", "BD", True),
         ("eq", "10", 10, False),
@@ -43,6 +46,8 @@ def _leaf(fact: str, op: str, value=None) -> LeafCondition:
         ("gt", 10, None, False),
         ("gt", 10, True, False),
         ("gt", 10, "20", False),
+        ("gte", 1, True, False),
+        ("lt", 1, True, False),
         ("gte", 10, 10, True),
         ("lt", 10, 9, True),
         ("lte", 10, 10, True),
@@ -57,12 +62,14 @@ def _leaf(fact: str, op: str, value=None) -> LeafCondition:
         ("not_in", [1, 2], 3, True),
         ("not_in", [1, 2], 1, False),
         ("not_in", [1, 2], True, True),  # bool != int, so True is not in [1, 2]
+        ("not_in", [True], 1, True),  # int 1 is not equal to boolean true
         ("not_in", [], 1, True),
         ("not_in", [], None, False),  # missing is ALWAYS False for not_in!
         ("not_in", [1, 2], None, False),
         # contains_any
         ("contains_any", ["Invest", "Bonus"], "INVESTMENT", True),
         ("contains_any", ["café"], "cafe\u0301", True),  # NFC normalization
+        ("contains_any", ["STRASSE"], "Die Straße", True),  # Unicode case folding
         ("contains_any", [], "anything", False),
         ("contains_any", [""], "anything", True),
         ("contains_any", [""], "", True),
@@ -115,6 +122,14 @@ def test_ordering_ties_stop_and_facts_read() -> None:
                 "stop": True,
             },
             {
+                "id": "R-PRE-UNMATCHED",
+                "priority": 5,
+                "enabled": True,
+                "when": {"fact": "f.unmatched", "op": "eq", "value": 99},
+                "then": {"decision": "DECLINE", "reason": "CARD_TESTING"},
+                "stop": False,
+            },
+            {
                 "id": "R-A",
                 "priority": 10,
                 "enabled": True,
@@ -131,6 +146,14 @@ def test_ordering_ties_stop_and_facts_read() -> None:
                 "stop": False,
             },
             {
+                "id": "R-MISSING",
+                "priority": 30,
+                "enabled": True,
+                "when": {"fact": "f.not_present", "op": "is_missing"},
+                "then": {"decision": "APPROVE", "reason": "NONE"},
+                "stop": False,
+            },
+            {
                 "id": "R-DISABLED",
                 "priority": 1,
                 "enabled": False,
@@ -143,12 +166,28 @@ def test_ordering_ties_stop_and_facts_read() -> None:
 
     # R-A (prio 10) runs before R-B (prio 10) by id codepoint order; R-B matches & stops, so R-C is not matched.
     # Still, f.after_stop MUST be in facts_read, while f.disabled_fact MUST NOT be.
-    res = evaluate(ruleset, {}, ctx={"f.a": 1, "f.b": 1, "f.after_stop": 1, "f.disabled_fact": 1})
+    res = evaluate(
+        ruleset,
+        {},
+        ctx={
+            "f.a": 1,
+            "f.b": 1,
+            "f.after_stop": 1,
+            "f.unmatched": 0,
+            "f.disabled_fact": 1,
+        },
+    )
     assert res.decision == "HOLD"
     assert res.matched_rules == ["R-A", "R-B"]
     assert res.reason_codes == ["MULE_ACTIVITY"]  # NONE dropped when real reason exists
     assert res.freeze is False
-    assert set(res.facts_read.keys()) == {"f.a", "f.b", "f.after_stop"}
+    assert res.facts_read == {
+        "f.a": 1,
+        "f.b": 1,
+        "f.after_stop": 1,
+        "f.unmatched": 0,
+        "f.not_present": None,
+    }
 
 
 def test_stop_rule_that_does_not_match_does_not_stop() -> None:
@@ -180,6 +219,52 @@ def test_stop_rule_that_does_not_match_does_not_stop() -> None:
     assert res.reason_codes == ["CARD_TESTING"]
     assert res.freeze is False
     assert res.facts_read == {"f.x": 1}  # event.amount excluded
+
+
+def test_unknown_facts_are_missing_through_fact_resolution() -> None:
+    ruleset = RulesetAST.model_validate({
+        "version": "R-unknown",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-NEQ",
+                "priority": 1,
+                "enabled": True,
+                "when": {"fact": "unknown.risk_score", "op": "neq", "value": 0},
+                "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER"},
+                "stop": False,
+            },
+            {
+                "id": "R-NOT-NEQ",
+                "priority": 2,
+                "enabled": True,
+                "when": {
+                    "not": {
+                        "fact": "unknown.risk_score",
+                        "op": "neq",
+                        "value": 0,
+                    }
+                },
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                "stop": False,
+            },
+            {
+                "id": "R-MISSING",
+                "priority": 3,
+                "enabled": True,
+                "when": {"fact": "unknown.risk_score", "op": "is_missing"},
+                "then": {"decision": "APPROVE", "reason": "NONE"},
+                "stop": False,
+            },
+        ],
+    })
+    event = {"type": "TRANSFER", "ts": "2026-12-10T22:00:00+06:00"}
+
+    res = evaluate(ruleset, event, FactContext(History()))
+
+    assert res.facts_read == {"unknown.risk_score": None}
+    assert res.matched_rules == ["R-NOT-NEQ", "R-MISSING"]
+    assert res.decision == "HOLD"
 
 
 def test_resolve_combinations_and_no_match() -> None:

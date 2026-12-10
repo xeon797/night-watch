@@ -278,9 +278,10 @@ def test_a_boolean_is_read_as_a_boolean() -> None:
     assert leaf["value"] is True
 
 
-def test_contains_any_phrase_without_is_is_compiled() -> None:
+@pytest.mark.parametrize("qualifier", ["", ", ignoring case"])
+def test_contains_any_is_compiled_without_wording_dependent_semantics(qualifier: str) -> None:
     text = (
-        'If the memo contains any of these, ignoring case: "Café", "FOO", decline it as '
+        f'If the memo contains any of these{qualifier}: "Café", "FOO", decline it as '
         "card testing and keep checking the rest."
     )
     out = parse_rule("R-1", text)

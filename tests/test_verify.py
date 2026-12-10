@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from nightwatch.compiler.verify import (
@@ -294,12 +296,12 @@ def test_check_quoted_rejects_invented_string() -> None:
     assert any("Invisible" in e for e in errors)
 
 
-def test_check_quoted_uses_nfc_and_lowercase_for_contains_any() -> None:
-    text = 'the memo contains any of these, ignoring case: "Café"'
+def test_check_quoted_uses_nfc_and_casefold_for_contains_any() -> None:
+    text = 'the memo contains any of these, ignoring case: "STRASSE"'
     ast = {
         "when": {
             "all": [
-                {"fact": "event.memo", "op": "contains_any", "value": ["CAFE\u0301"]}
+                {"fact": "event.memo", "op": "contains_any", "value": ["Straße"]}
             ]
         }
     }
@@ -352,6 +354,25 @@ def test_slugify_concept_drops_event_prefix() -> None:
 def test_check_types_flags_bool_as_number() -> None:
     ast = {"when": {"all": [{"fact": "event.success", "op": "eq", "value": 1}]}}
     errors = check_types(ast, "the login worked equals 1")
+    assert any("boolean is never a number" in e for e in errors)
+
+
+@pytest.mark.parametrize("op", ["gt", "gte", "lt", "lte"])
+def test_check_types_rejects_ordering_numeric_comparison_on_boolean_fact(op: str) -> None:
+    ast = {"when": {"all": [{"fact": "event.success", "op": op, "value": 1}]}}
+    errors = check_types(ast, "the login worked is 1 or more")
+    assert any("needs a numeric fact" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    "op,value",
+    [("eq", 1), ("neq", 1), ("in", [1]), ("not_in", [1])],
+)
+def test_check_types_rejects_boolean_number_traps_in_comparison_and_membership(
+    op: str, value: Any
+) -> None:
+    ast = {"when": {"all": [{"fact": "event.success", "op": op, "value": value}]}}
+    errors = check_types(ast, "the login worked is not equal to 1")
     assert any("boolean is never a number" in e for e in errors)
 
 

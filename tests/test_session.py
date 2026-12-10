@@ -206,6 +206,10 @@ async def test_idempotency_after_rules_update_and_while_pending() -> None:
         b2_bad = {**b2, "amount": 999}
         r2_bad = await client.post("/decide", json=b2_bad)
         assert r2_bad.status_code == 409 and r2_bad.json() == {"error": "PAYLOAD_MISMATCH"}
+        b2_changed_ts = {**b2, "ts": _ts(99)}
+        r2_changed_ts = await client.post("/decide", json=b2_changed_ts)
+        assert r2_changed_ts.status_code == 409
+        assert r2_changed_ts.json() == {"error": "PAYLOAD_MISMATCH"}
 
         # Duplicate while pending (slow compiler on RULES_UPDATE)
         orig_compiler = get_compiler()

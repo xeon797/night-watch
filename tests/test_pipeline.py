@@ -11,6 +11,7 @@ from nightwatch.compiler import get_compiler, ruleset_from_compiled, set_compile
 from nightwatch.compiler.gemini import GeminiError
 from nightwatch.pipeline import process
 from nightwatch.rules.ast import RulesetAST
+from nightwatch.rules.features import compute_feature
 from nightwatch.session import Session
 from nightwatch.validation import DHAKA_TZ
 
@@ -183,11 +184,14 @@ async def test_frozen_insufficient_funds_and_money_in_into_frozen() -> None:
     assert b4["decision"] == "APPROVE"
     assert b4["balance_after"] == 12000
     assert b4["facts"] == {}
+    assert "balance_after" in b4 and "facts" in b4
 
     # Insufficient funds on A-2 (balance 5000, amount 5001)
     st, b5 = await process(sess, _transfer(5, acct="A-2", amt=5001))
     assert b5["decision"] == "DECLINE"
     assert b5["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+    assert b5["matched_rules"] == []
+    assert b5["actions"] == []
     assert b5["balance_after"] == 5000
     assert b5["facts"] == {}
 
@@ -195,6 +199,196 @@ async def test_frozen_insufficient_funds_and_money_in_into_frozen() -> None:
     st, b6 = await process(sess, _transfer(6, acct="A-2", amt=5000))
     assert b6["decision"] == "APPROVE"
     assert b6["balance_after"] == 0
+
+
+@pytest.mark.anyio
+async def test_declined_money_out_events_remain_in_history_and_later_features() -> None:
+    ast_obj = ruleset_from_compiled(
+        "R-history-declines",
+        {"decision": "APPROVE", "reason": "NONE"},
+        [
+            {
+                "id": "R-FREEZE",
+                "priority": 1,
+                "enabled": True,
+                "when": {"fact": "event.amount", "op": "eq", "value": 10000},
+                "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+                "stop": True,
+            },
+            {
+                "id": "R-DECLINE",
+                "priority": 2,
+                "enabled": True,
+                "when": {"fact": "event.amount", "op": "eq", "value": 2500},
+                "then": {"decision": "DECLINE", "reason": "CARD_TESTING"},
+                "stop": True,
+            },
+            {
+                "id": "R-READ-FEATURES",
+                "priority": 3,
+                "enabled": True,
+                "when": {
+                    "all": [
+                        {"fact": "f.out_count_10m", "op": "eq", "value": -1},
+                        {"fact": "f.out_sum_30m", "op": "eq", "value": -1},
+                        {"fact": "f.mins_since_out", "op": "eq", "value": -1},
+                        {"fact": "f.tr_max_60m", "op": "eq", "value": -1},
+                    ]
+                },
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                "stop": False,
+            },
+        ],
+    )
+    sess = await _make_session(ast_obj)
+
+    _, declined = await process(sess, _transfer(2, mins=1, amt=10000, cp="X-FROZEN"))
+    _, frozen = await process(sess, _transfer(3, mins=2, amt=1, cp="X-FROZEN-2"))
+    assert declined["decision"] == "DECLINE"
+    assert frozen["reason_codes"] == ["ACCOUNT_FROZEN"]
+
+    # Later feature calculation sees both the rule decline and frozen decline.
+    later_a1 = _transfer(4, mins=3, amt=1)
+    assert compute_feature("f.out_count_10m", later_a1, sess.history) == 2
+    assert compute_feature("f.out_sum_30m", later_a1, sess.history) == 10001
+    assert compute_feature("f.mins_since_out", later_a1, sess.history) == 1
+    assert compute_feature("f.tr_max_60m", later_a1, sess.history) == 10000
+
+    # A-2 first incurs a system insufficient-funds decline, then a rule-engine
+    # decline; both appear in the facts of its next money-out event.
+    _, insufficient = await process(sess, _transfer(4, mins=4, amt=5001, acct="A-2"))
+    assert insufficient["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+    _, credited = await process(
+        sess,
+        {
+            "session_id": "S-PIPE",
+            "seq": 5,
+            "type": "SALARY_CREDIT",
+            "ts": _ts(5),
+            "received_at": _ts(5),
+            "customer": _cust("C-2"),
+            "account_id": "A-2",
+            "amount": 1000,
+            "source": "Co",
+        },
+    )
+    assert credited["balance_after"] == 6000
+
+    approved_event = _transfer(6, mins=6, amt=1, acct="A-2")
+    approved_event["customer"] = _cust("C-2")
+    _, approved = await process(sess, approved_event)
+    assert approved["facts"] == {
+        "f.out_count_10m": 1,
+        "f.out_sum_30m": 5001,
+        "f.mins_since_out": 2,
+        "f.tr_max_60m": 5001,
+    }
+
+    rule_declined_event = _transfer(7, mins=7, amt=2500, acct="A-2")
+    rule_declined_event["customer"] = _cust("C-2")
+    _, rule_declined = await process(sess, rule_declined_event)
+    assert rule_declined["decision"] == "DECLINE"
+
+    later_a2 = _transfer(8, mins=9, amt=1, acct="A-2")
+    assert compute_feature("f.out_count_10m", later_a2, sess.history) == 3
+    assert compute_feature("f.out_sum_30m", later_a2, sess.history) == 7502
+    assert compute_feature("f.mins_since_out", later_a2, sess.history) == 2
+    assert compute_feature("f.tr_max_60m", later_a2, sess.history) == 5001
+
+
+@pytest.mark.anyio
+async def test_fraud_verdict_marks_approved_declined_and_frozen_transfers() -> None:
+    ast_obj = ruleset_from_compiled(
+        "R-fraud-verdicts",
+        {"decision": "APPROVE", "reason": "NONE"},
+        [
+            {
+                "id": "R-DECLINE",
+                "priority": 1,
+                "enabled": True,
+                "when": {"fact": "event.amount", "op": "eq", "value": 2000},
+                "then": {"decision": "DECLINE", "reason": "CARD_TESTING"},
+                "stop": False,
+            },
+            {
+                "id": "R-FREEZE",
+                "priority": 2,
+                "enabled": True,
+                "when": {"fact": "event.amount", "op": "eq", "value": 3000},
+                "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+                "stop": False,
+            },
+        ],
+    )
+    sess = await _make_session(ast_obj)
+
+    _, approved = await process(sess, _transfer(2, amt=1000, cp="X-APPROVED"))
+    _, declined = await process(sess, _transfer(3, mins=2, amt=2000, cp="X-DECLINED"))
+    _, frozen_rule = await process(sess, _transfer(4, mins=3, amt=3000, cp="X-FROZEN-RULE"))
+    _, frozen_system = await process(sess, _transfer(5, mins=4, amt=500, cp="X-FROZEN-SYSTEM"))
+    assert [approved["decision"], declined["decision"], frozen_rule["decision"], frozen_system["reason_codes"]] == [
+        "APPROVE", "DECLINE", "DECLINE", ["ACCOUNT_FROZEN"]
+    ]
+
+    # A transfer hold may already have been resolved before its FRAUD verdict.
+    await process(sess, {
+        "session_id": sess.id, "seq": 6, "type": "ANALYST_VERDICT",
+        "ts": _ts(5), "received_at": _ts(5), "ref_seq": 2, "verdict": "FRAUD",
+    })
+    for seq, ref_seq in ((7, 3), (8, 4), (9, 5)):
+        status, body = await process(sess, {
+            "session_id": sess.id, "seq": seq, "type": "ANALYST_VERDICT",
+            "ts": _ts(seq), "received_at": _ts(seq), "ref_seq": ref_seq, "verdict": "FRAUD",
+        })
+        assert status == 200 and body == {
+            "decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []
+        }
+
+    _, login = await process(sess, {
+        "session_id": sess.id, "seq": 10, "type": "LOGIN",
+        "ts": _ts(10), "received_at": _ts(10), "customer": _cust(),
+        "device_id": "D-1", "geo": "Dhaka", "success": True,
+    })
+    assert login["decision"] == "ACK"
+    for seq, ref_seq in ((11, 10), (12, 12), (13, 99)):
+        _, body = await process(sess, {
+            "session_id": sess.id, "seq": seq, "type": "ANALYST_VERDICT",
+            "ts": _ts(seq), "received_at": _ts(seq), "ref_seq": ref_seq, "verdict": "FRAUD",
+        })
+        assert body["decision"] == "ACK"
+    sess.given_up.add(14)
+    _, given_up_verdict = await process(sess, {
+        "session_id": sess.id, "seq": 15, "type": "ANALYST_VERDICT",
+        "ts": _ts(15), "received_at": _ts(15), "ref_seq": 14, "verdict": "FRAUD",
+    })
+    assert given_up_verdict["decision"] == "ACK"
+    assert sess.ledger is not None
+    assert sess.ledger.available("A-1") == 9000
+    assert all(
+        sess.history.is_confirmed_fraud(payee)
+        for payee in ("X-APPROVED", "X-DECLINED", "X-FROZEN-RULE", "X-FROZEN-SYSTEM")
+    )
+    assert not sess.history.is_confirmed_fraud("X-UNPROCESSED")
+
+
+@pytest.mark.anyio
+async def test_session_end_is_ack_and_later_events_do_not_crash() -> None:
+    ast_obj = ruleset_from_compiled(
+        "R-end", {"decision": "APPROVE", "reason": "NONE"}, []
+    )
+    sess = await _make_session(ast_obj)
+    status, ended = await process(sess, {
+        "session_id": sess.id, "seq": 2, "type": "SESSION_END",
+        "ts": _ts(1), "received_at": _ts(1),
+    })
+    assert status == 200
+    assert ended == {
+        "decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []
+    }
+    assert "balance_after" not in ended and "facts" not in ended
+    _, later = await process(sess, _transfer(3, mins=2, amt=1000))
+    assert later["decision"] == "APPROVE"
+    assert later["balance_after"] == 9000
 
 
 @pytest.mark.anyio
@@ -239,6 +433,7 @@ async def test_hold_capacity_and_verdicts_and_confirmed_fraud() -> None:
     assert h3["matched_rules"] == ["R-H"]
     assert h3["balance_after"] == 7000
     assert sess.ledger is not None
+    assert sum(sess.ledger.hour_counts.values()) == 2
     assert sess.ledger.available("A-2") == 6000  # INTERNAL approve credited instantly!
 
     # Verdict LEGIT on seq 2 (INTERNAL hold) -> credits A-2, capacity NOT returned
