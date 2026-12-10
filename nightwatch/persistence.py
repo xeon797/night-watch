@@ -46,11 +46,18 @@ class WalWriter:
     def _append_sync(self, encoded: bytes) -> None:
         assert self.path is not None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            size = os.lseek(fd, 0, os.SEEK_END)
+            if size:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    os.write(fd, b"\n")
             remaining = memoryview(encoded)
             while remaining:
                 written = os.write(fd, remaining)
+                if written == 0:
+                    raise OSError("short write while appending WAL record")
                 remaining = remaining[written:]
             os.fsync(fd)
         finally:

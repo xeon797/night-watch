@@ -123,6 +123,13 @@ async def test_partial_night0_and_night1_wal_recovery_and_duplicate_replay(
             _assert_golden(body, delivery["body"])
             assert body == session.responses[event["seq"]][2]
 
+    restarted = SessionStore()
+    await recover_store(restarted, wal.path)
+    for session_id, complete_session in recovered.sessions.items():
+        replayed = restarted.sessions[session_id]
+        assert replayed.next_seq == complete_session.next_seq
+        assert replayed.responses.keys() == complete_session.responses.keys()
+
 
 @pytest.mark.anyio
 async def test_given_up_wal_marker_is_restored(tmp_path: Path, recovery_compiler: None) -> None:
