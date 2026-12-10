@@ -93,6 +93,7 @@ def canonical(node: Any) -> Any:
 
     - all/all and any/any nesting is flattened.
     - all/any children are sorted by their canonical JSON.
+    - a group holding a single child is the same as that child.
     - `in`/`not_in` list order is significant and is preserved.
     """
     if isinstance(node, list):
@@ -106,13 +107,34 @@ def canonical(node: Any) -> Any:
         return out
     if "all" in node:
         children = _flatten(node["all"], "all")
+        if not children:
+            return {"all": []}
+        if len(children) == 1:
+            return canonical(children[0])
         return {"all": sorted((canonical(c) for c in children), key=_sort_key)}
     if "any" in node:
         children = _flatten(node["any"], "any")
+        if not children:
+            return {"any": []}
+        if len(children) == 1:
+            return canonical(children[0])
         return {"any": sorted((canonical(c) for c in children), key=_sort_key)}
     if "not" in node:
         return {"not": canonical(node["not"])}
     return node
+
+
+def canonical_rule(node: Any) -> Any:
+    """Canonical form of a condition tree, with a bare leaf widened to `all`.
+
+    A single condition may be written as a bare leaf or as an `all` holding
+    one child. The two mean exactly the same thing, so they are canonicalised
+    to the same shape before comparison.
+    """
+    out = canonical(node)
+    if isinstance(out, dict) and "fact" in out and "op" in out:
+        return {"all": [out]}
+    return out
 
 
 def canonical_value(value: Any) -> Any:
@@ -139,7 +161,7 @@ def _sort_key(node: Any) -> str:
 
 def ast_equal(a: Any, b: Any) -> bool:
     """Exact equality of two compiled rules (or condition trees)."""
-    return _sort_key(canonical(a)) == _sort_key(canonical(b))
+    return _sort_key(canonical_rule(a)) == _sort_key(canonical_rule(b))
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +580,7 @@ __all__ = [
     "ast_equal",
     "build_gold",
     "canonical",
+    "canonical_rule",
     "random_rule",
     "write_gold",
 ]

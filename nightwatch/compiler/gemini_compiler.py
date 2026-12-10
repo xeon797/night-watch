@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from nightwatch.compiler.fallback_parser import parse_rule
 from nightwatch.compiler.gemini import GeminiClient, GeminiError
 from nightwatch.compiler.loader import placeholder_compiled_rule, ruleset_from_compiled
 from nightwatch.compiler.prompt import (
@@ -67,6 +68,7 @@ class CompileStats:
     hedges: int = 0
     late_patches: int = 0
     placeholders: int = 0
+    pattern_fallbacks: int = 0
     per_model_errors: dict[str, int] = field(default_factory=dict)
     latencies_ms: list[int] = field(default_factory=list)
 
@@ -93,6 +95,7 @@ class CompileStats:
             "hedges": self.hedges,
             "late_patches": self.late_patches,
             "placeholders": self.placeholders,
+            "pattern_fallbacks": self.pattern_fallbacks,
             "per_model_errors": dict(self.per_model_errors),
             "p50_latency_ms": self.percentile(50),
             "p95_latency_ms": self.percentile(95),
@@ -123,12 +126,14 @@ class GeminiCompiler:
         max_retries: int = 1,
         hedge_after_s: float = HEDGE_AFTER_S,
         system_prompt: str | None = None,
+        use_pattern_fallback: bool = True,
     ) -> None:
         self.client = client or GeminiClient()
         self.use_cache = use_cache
         self.cache_path = Path(cache_path or os.environ.get("CACHE_PATH", DEFAULT_CACHE_PATH))
         self.max_retries = max_retries
         self.hedge_after_s = hedge_after_s
+        self.use_pattern_fallback = use_pattern_fallback
         self.system_prompt = system_prompt if system_prompt is not None else build_system_prompt()
         self.stats = CompileStats()
 
@@ -238,7 +243,9 @@ class GeminiCompiler:
             )
 
         if best is None:
-            return None
+            # No model answered at all: fall back to the deterministic pattern
+            # parser (D15). It only fires when every clause is understood.
+            return self._pattern_fallback(rule_id, text, key)
         candidate, report = best
         # D20: any remaining *error* makes the candidate unsafe to use. The
         # verifier already separates hard errors from soft warnings, so a
@@ -251,7 +258,7 @@ class GeminiCompiler:
                 "; ".join(report.errors[:4]),
             )
             self._log_rule(rule_id, key, models[0], report, attempts=self.max_retries + 1, cache_hit=False)
-            return None
+            return self._pattern_fallback(rule_id, text, key)
         # Warnings remain: usable but never cached.
         logger.warning(
             "compile rule id=%s key=%s accepted with warnings: %s",
@@ -260,6 +267,47 @@ class GeminiCompiler:
             "; ".join(report.warnings[:4]),
         )
         self._log_rule(rule_id, key, models[0], report, attempts=self.max_retries + 1, cache_hit=False)
+        return report.fixed
+
+    def _pattern_fallback(self, rule_id: str, text: str, key: str) -> dict[str, Any] | None:
+        """Try the deterministic pattern parser (D15, last resort).
+
+        The parser never guesses: it returns None unless every clause of the
+        text is understood. A None result means the rule becomes a
+        never-matching placeholder, which is the safe outcome.
+        """
+        if not self.use_pattern_fallback:
+            return None
+        try:
+            parsed = parse_rule(rule_id, text)
+        except Exception:
+            logger.exception("pattern fallback failed for rule id=%s", rule_id)
+            return None
+        if parsed is None:
+            logger.warning(
+                "compile rule id=%s key=%s: no model answer and no pattern match; "
+                "using a placeholder",
+                rule_id,
+                key[:8],
+            )
+            return None
+        report = verify(text, parsed)
+        if report.errors:
+            logger.error(
+                "compile rule id=%s key=%s: pattern fallback produced errors: %s",
+                rule_id,
+                key[:8],
+                "; ".join(report.errors[:4]),
+            )
+            return None
+        logger.warning(
+            "compile rule id=%s key=%s: compiled by the pattern fallback",
+            rule_id,
+            key[:8],
+        )
+        self.stats.pattern_fallbacks += 1
+        # A pattern-fallback result is never cached: the cache holds verified
+        # model output, and the fallback is the weaker path.
         return report.fixed
 
     async def _call_chain(

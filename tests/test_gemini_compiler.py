@@ -504,3 +504,85 @@ async def test_missing_api_key_degrades_to_placeholders(tmp_path: Path) -> None:
     assert isinstance(ruleset.rules[0].when, AnyCondition)
     assert ruleset.rules[0].when.any == []
     assert len(client.calls) == 0
+
+
+# ---------------------------------------------------------------------------
+# The pattern fallback (D15)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_pattern_fallback_compiles_when_every_model_fails(tmp_path: Path) -> None:
+    """No model answered, so the deterministic parser takes over."""
+    client = FakeClient([GeminiError("model exploded", status=500)])
+    compiler = _compiler(client, tmp_path)
+
+    ruleset = await compiler.compile_ruleset(
+        _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
+    )
+    rule = ruleset.rules[0]
+    assert rule.then.decision == "DECLINE"
+    assert rule.then.reason == "ACCOUNT_TAKEOVER"
+    assert rule.then.freeze is True
+    assert compiler.stats.pattern_fallbacks == 1
+
+
+@pytest.mark.anyio
+async def test_the_pattern_fallback_compiles_after_a_rejected_candidate(tmp_path: Path) -> None:
+    """A candidate that fails verification is rejected; the parser then takes over."""
+    bad = {
+        "id": "R-ATO-02",
+        "when": {"all": [{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 1}]},
+        "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+        "stop": True,
+    }
+    client = FakeClient([_model_json(bad)])
+    compiler = _compiler(client, tmp_path)
+
+    ruleset = await compiler.compile_ruleset(
+        _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
+    )
+    rule = ruleset.rules[0]
+    assert rule.then.decision == "DECLINE"
+    assert rule.then.freeze is True
+    assert compiler.stats.pattern_fallbacks == 1
+
+
+@pytest.mark.anyio
+async def test_the_pattern_fallback_is_never_cached(tmp_path: Path) -> None:
+    """The cache holds verified model output, not the weaker fallback."""
+    client = FakeClient([GeminiError("model exploded", status=500)])
+    compiler = _compiler(client, tmp_path)
+
+    await compiler.compile_ruleset(_raw([{"id": "R-ATO-02", "text": R1_TEXT}]))
+    cache = tmp_path / "cache.jsonl"
+    assert not cache.exists() or cache.read_text(encoding="utf-8").strip() == ""
+
+
+@pytest.mark.anyio
+async def test_a_text_the_parser_cannot_read_stays_a_placeholder(tmp_path: Path) -> None:
+    """An unknown concept is not guessed at - the rule never fires."""
+    client = FakeClient([GeminiError("model exploded", status=500)])
+    compiler = _compiler(client, tmp_path)
+
+    text = (
+        "If the number of failed logins of the same customer in the 90 minutes before this one "
+        "is 2 or more, decline it as an account takeover and keep checking the rest."
+    )
+    ruleset = await compiler.compile_ruleset(_raw([{"id": "R-1", "text": text}]))
+    assert isinstance(ruleset.rules[0].when, AnyCondition)
+    assert ruleset.rules[0].when.any == []
+    assert compiler.stats.pattern_fallbacks == 0
+
+
+@pytest.mark.anyio
+async def test_the_pattern_fallback_can_be_switched_off(tmp_path: Path) -> None:
+    client = FakeClient([GeminiError("model exploded", status=500)])
+    compiler = _compiler(client, tmp_path, use_pattern_fallback=False)
+
+    ruleset = await compiler.compile_ruleset(
+        _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
+    )
+    assert isinstance(ruleset.rules[0].when, AnyCondition)
+    assert ruleset.rules[0].when.any == []
+    assert compiler.stats.pattern_fallbacks == 0
