@@ -62,10 +62,10 @@ def read_records(path: str | os.PathLike[str] | None) -> list[dict[str, Any]]:
     if not path:
         return []
     wal_path = Path(path)
-    if not wal_path.exists() or wal_path.stat().st_size == 0:
-        return []
     records: list[dict[str, Any]] = []
     try:
+        if not wal_path.exists() or wal_path.stat().st_size == 0:
+            return records
         with wal_path.open("rb") as stream:
             for line_number, raw in enumerate(stream, 1):
                 try:

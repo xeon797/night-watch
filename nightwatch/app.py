@@ -34,8 +34,9 @@ async def _keepalive_loop(url: str) -> None:
         while True:
             await asyncio.sleep(480)
             try:
-                await client.get(f"{url.rstrip('/')}/health")
-            except httpx.HTTPError as exc:
+                response = await client.get(f"{url.rstrip('/')}/health")
+                response.raise_for_status()
+            except (httpx.HTTPError, ValueError) as exc:
                 logger.debug("Keepalive ping failed: %s", exc)
 
 
