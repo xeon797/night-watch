@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from nightwatch.compiler import build_compiler, get_compiler, set_compiler
+from nightwatch.persistence import WalWriter, recover_store
 from nightwatch.pipeline import ACK_BODY
 from nightwatch.session import SessionStore
 from nightwatch.validation import ValidationError, validate
@@ -22,8 +26,41 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nightwatch.api")
 
-app = FastAPI(title="Night Watch", version="0.3.0")
 store = SessionStore()
+
+
+async def _keepalive_loop(url: str) -> None:
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        while True:
+            await asyncio.sleep(480)
+            try:
+                await client.get(f"{url.rstrip('/')}/health")
+            except httpx.HTTPError as exc:
+                logger.debug("Keepalive ping failed: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    wal = WalWriter.from_env()
+    store.wal = wal
+    await recover_store(store, wal.path)
+    keepalive_url = os.environ.get("KEEPALIVE_URL", "").strip()
+    keepalive_task = (
+        asyncio.create_task(_keepalive_loop(keepalive_url)) if keepalive_url else None
+    )
+    try:
+        yield
+    finally:
+        if keepalive_task is not None:
+            keepalive_task.cancel()
+            try:
+                await keepalive_task
+            except asyncio.CancelledError:
+                pass
+        store.wal = None
+
+
+app = FastAPI(title="Night Watch", version="0.3.0", lifespan=lifespan)
 
 
 def _install_compiler() -> None:

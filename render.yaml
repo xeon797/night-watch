@@ -9,6 +9,10 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
+      - key: COMPILER_MODE
+        value: auto
+      - key: WAL_PATH
+        value: .cache/nightwatch_wal.jsonl
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

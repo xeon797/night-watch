@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from nightwatch import app as app_module
 from nightwatch.compiler import get_compiler, set_compiler
 from nightwatch.compiler.handwritten import HandwrittenCompiler
 from nightwatch.persistence import WalWriter, recover_store
@@ -138,3 +140,41 @@ async def test_given_up_wal_marker_is_restored(tmp_path: Path, recovery_compiler
     assert ("given_up", 2) in session.proc_log
     assert session.next_seq == 4
     assert 3 in session.responses
+
+
+@pytest.mark.anyio
+async def test_app_lifespan_recovers_and_cancels_optional_keepalive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wal = WalWriter(tmp_path / "startup.jsonl")
+    start = _with_suffix(_night(NIGHT1_PATH)["deliveries"][0], "-startup")
+    await wal.append_event(start)
+    test_store = SessionStore()
+    compiler = RecoveryCompiler()
+    original_compiler = get_compiler()
+    set_compiler(compiler)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def keepalive(url: str) -> None:
+        assert url == "https://example.test/"
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(app_module, "store", test_store)
+    monkeypatch.setattr(app_module, "_keepalive_loop", keepalive)
+    monkeypatch.setenv("WAL_PATH", str(wal.path))
+    monkeypatch.setenv("KEEPALIVE_URL", "https://example.test/")
+    try:
+        async with app_module.lifespan(app_module.app):
+            assert (await app_module.health()) == {"status": "ok"}
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            assert "S-P-T1-startup" in test_store.sessions
+    finally:
+        set_compiler(original_compiler)
+    assert stopped.is_set()
+    assert test_store.wal is None
