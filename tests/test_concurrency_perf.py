@@ -16,6 +16,7 @@ from nightwatch.history import History
 from nightwatch.rules.ast import RulesetAST
 from nightwatch.rules.evaluator import evaluate
 from nightwatch.rules.facts import FactContext
+from nightwatch.rules.keywords import FEATURE_NAMES
 from nightwatch.validation import DHAKA_TZ
 
 
@@ -142,3 +143,81 @@ def test_micro_benchmark_3000_history_events() -> None:
         evaluate(ruleset, curr, ctx)
     per_eval_ms = ((time.perf_counter() - t0) / 20.0) * 1000.0
     assert per_eval_ms < 50.0, f"Too slow: {per_eval_ms:.2f} ms"
+
+
+def test_all_window_features_with_5000_history_events_under_300ms() -> None:
+    history = History()
+    for seq in range(1, 5001):
+        kind = ("TRANSFER", "LOGIN", "CARD_TXN", "MFS_CASHOUT", "BILL_PAY")[seq % 5]
+        event: dict[str, Any] = {
+            "session_id": "S-FEATURE-PERF",
+            "seq": seq,
+            "type": kind,
+            "ts": _ts(seq),
+            "received_at": _ts(seq),
+            "customer": _cust(f"C-{seq % 50}"),
+            "account_id": f"A-{seq % 50}",
+            "amount": 1000 + seq % 10000,
+            "device_id": f"D-{seq % 20}",
+            "geo": "Dhaka",
+            "success": seq % 2 == 0,
+            "card_id": f"CARD-{seq % 10}",
+            "agent_id": f"AG-{seq % 7}",
+            "memo": "Cash",
+            "method": "SMS_OTP",
+            "new_device_id": f"D-{seq % 20}",
+            "counterparty": {
+                "account_id": f"X-{seq % 30}",
+                "bank": "EBL",
+                "name": "P",
+                "first_seen": None,
+            },
+        }
+        history.add(event)
+
+    feature_leaves = [
+        {"fact": name, "op": "is_missing", "value": None}
+        for name in sorted(FEATURE_NAMES)
+    ]
+    ruleset = RulesetAST.model_validate({
+        "version": "R-all-features-perf",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": f"R-{index:02d}",
+                "priority": index,
+                "enabled": True,
+                "when": {"all": feature_leaves},
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                "stop": False,
+            }
+            for index in range(1, 21)
+        ],
+    })
+    current = {
+        "session_id": "S-FEATURE-PERF",
+        "seq": 5001,
+        "type": "TRANSFER",
+        "ts": _ts(5001),
+        "received_at": _ts(5001),
+        "customer": _cust("C-1"),
+        "account_id": "A-1",
+        "amount": 5000,
+        "device_id": "D-1",
+        "geo": "Dhaka",
+        "rail": "NPSB",
+        "counterparty": {
+            "account_id": "X-1", "bank": "EBL", "name": "P", "first_seen": None,
+        },
+    }
+
+    started = time.perf_counter()
+    result = evaluate(
+        ruleset,
+        current,
+        FactContext(history=history, get_balance=lambda _account: 100000),
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    print(f"all 49 window features over 5000 events: {elapsed_ms:.2f}ms")
+    assert set(result.facts_read) == set(FEATURE_NAMES)
+    assert elapsed_ms < 300.0, f"All-feature evaluation took {elapsed_ms:.2f} ms"
