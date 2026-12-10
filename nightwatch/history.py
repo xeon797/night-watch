@@ -47,6 +47,9 @@ class History:
 
     def add(self, event: dict[str, Any]) -> None:
         """Append a valid, non-duplicate processed event to history (RL §1.6)."""
+        ev_type = event.get("type")
+        if ev_type in ("SESSION_START", "RULES_UPDATE", "SESSION_END"):
+            return
         ts_epoch = parse_dhaka_ts(event.get("ts"))
         if ts_epoch is None:
             raise ValueError(f"Invalid ts in event seq={event.get('seq')}")
@@ -60,7 +63,6 @@ class History:
             if val is not None:
                 idx.setdefault(val, []).append(entry)
 
-        ev_type = event.get("type")
         if ev_type == "BENEFICIARY_ADD":
             cust_id = get_dotted_path(event, "customer.id")
             ben_acct = get_dotted_path(event, "beneficiary.account_id")
