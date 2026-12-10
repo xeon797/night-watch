@@ -12,6 +12,7 @@ from typing import Any
 from nightwatch.compiler import get_compiler
 from nightwatch.history import History
 from nightwatch.ledger import Ledger
+from nightwatch.persistence import WalWriter
 from nightwatch.pipeline import Record, process
 from nightwatch.rules.ast import RulesetAST
 from nightwatch.rules.keywords import MONEY_TYPES
@@ -42,6 +43,7 @@ class Pending:
     payload_hash: str
     future: asyncio.Future[tuple[int, dict[str, Any]]]
     cap_timer: asyncio.TimerHandle | None = None
+    persist_task: asyncio.Task[None] | None = None
 
 
 @dataclass(slots=True)
@@ -68,8 +70,17 @@ class Session:
 class SessionStore:
     """In-memory store of active and completed sessions (single-worker event loop)."""
 
-    def __init__(self) -> None:
+    def __init__(self, wal: WalWriter | None = None) -> None:
         self.sessions: dict[str, Session] = {}
+        self.wal = wal
+
+    def _record_given_up(self, sess: Session, seq: int) -> None:
+        if seq in sess.given_up:
+            return
+        sess.given_up.add(seq)
+        sess.proc_log.append(("given_up", seq))
+        if self.wal is not None:
+            asyncio.create_task(self.wal.append_given_up(sess.id, seq))
 
     def _arm_gap_timer(self, sess: Session) -> None:
         if sess.gap_timer is not None or not sess.buffer or sess.next_seq in sess.buffer:
@@ -93,9 +104,7 @@ class SessionStore:
         # D6: Give up entire contiguous missing run up to lowest buffered seq - 1
         min_buffered = min(sess.buffer.keys())
         for missing_seq in range(sess.next_seq, min_buffered):
-            if missing_seq not in sess.given_up:
-                sess.given_up.add(missing_seq)
-                sess.proc_log.append(("given_up", missing_seq))
+            self._record_given_up(sess, missing_seq)
         sess.next_seq = min_buffered
         asyncio.create_task(self.drain(sess))
 
@@ -110,9 +119,8 @@ class SessionStore:
             return
         # D7: Give up all missing slots below target_seq and drain
         for s in range(sess.next_seq, target_seq):
-            if s not in sess.buffer and s not in sess.given_up:
-                sess.given_up.add(s)
-                sess.proc_log.append(("given_up", s))
+            if s not in sess.buffer:
+                self._record_given_up(sess, s)
         self._cancel_gap_timer(sess)
         asyncio.create_task(self.drain(sess))
 
@@ -133,6 +141,8 @@ class SessionStore:
                     pending.cap_timer.cancel()
                     pending.cap_timer = None
 
+                if pending.persist_task is not None:
+                    await pending.persist_task
                 status, body = await process(sess, pending.event)
                 # Leave entry in buffer until response is stored so mid-flight duplicates await it
                 sess.responses[sess.next_seq] = (pending.payload_hash, status, body)
@@ -206,7 +216,15 @@ class SessionStore:
         # 6. Buffer, arm timers, drain, and await result
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
-        pending = Pending(event=event, payload_hash=phash, future=fut)
+        persist_task = (
+            asyncio.create_task(self.wal.append_event(event)) if self.wal is not None else None
+        )
+        pending = Pending(
+            event=event,
+            payload_hash=phash,
+            future=fut,
+            persist_task=persist_task,
+        )
         sess.buffer[seq] = pending
         pending.cap_timer = loop.call_later(MAX_WAIT_S, self._on_cap_timeout, sess, seq)
 
