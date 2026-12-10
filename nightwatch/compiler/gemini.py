@@ -240,7 +240,12 @@ class GeminiClient:
                         "content-type": "application/json",
                     },
                     json=payload,
-                    timeout=httpx.Timeout(connect=2.0, read=max(0.1, remaining or 30.0)),
+                    timeout=httpx.Timeout(
+                        connect=2.0,
+                        read=max(0.1, remaining or 30.0),
+                        write=10.0,
+                        pool=2.0,
+                    ),
                 )
             except httpx.TimeoutException as exc:
                 raise GeminiError(f"model call timed out: {exc}") from None

@@ -47,22 +47,6 @@ HEDGE_AFTER_S = 2.0
 BUDGET_SESSION_START_S = 5.0
 BUDGET_RULES_UPDATE_S = 4.0
 
-#: Error classes that make a candidate unsafe to use at all.
-_STRUCTURAL_ERROR_MARKERS = (
-    "not in the keyword table",
-    "does not state an outcome",
-    "invalid condition shape",
-    "invalid decision",
-    "invalid reason",
-    "needs an integer value",
-    "needs a list value",
-    "needs a list of strings",
-    "is_missing",
-    "must have a null value",
-    "freeze is only allowed",
-    "nesting deeper than",
-)
-
 
 def cache_key(text: str) -> str:
     """The cache key of one rule text (D16)."""
@@ -256,10 +240,12 @@ class GeminiCompiler:
         if best is None:
             return None
         candidate, report = best
-        # Only a candidate whose remaining errors are soft may be used.
-        if any(any(marker in err for marker in _STRUCTURAL_ERROR_MARKERS) for err in report.errors):
+        # D20: any remaining *error* makes the candidate unsafe to use. The
+        # verifier already separates hard errors from soft warnings, so a
+        # candidate that still has errors after the retries is rejected.
+        if report.errors:
             logger.error(
-                "compile rule id=%s key=%s rejected: structural errors remain: %s",
+                "compile rule id=%s key=%s rejected: %s",
                 rule_id,
                 key[:8],
                 "; ".join(report.errors[:4]),

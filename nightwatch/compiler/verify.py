@@ -371,18 +371,19 @@ def _suggestions(name: str) -> list[str]:
 def slugify_concept(name: str) -> str:
     """Turn a free-text concept into a snake_case slug for `unknown.<slug>`.
 
-    A leading "event." prefix is dropped so that a made-up event field such as
+    A dotted path keeps only its last segment, so a made-up event field such as
     "event.customer.risk_score" becomes "unknown.risk_score" rather than
     "unknown.event_customer_risk_score".
     """
-    norm = unicodedata.normalize("NFKD", name).strip().lower()
+    raw = name.strip()
+    if "." in raw:
+        raw = raw.rsplit(".", 1)[1]
+    norm = unicodedata.normalize("NFKD", raw).strip().lower()
     norm = "".join(ch if ch.isalnum() else " " for ch in norm)
     parts = [p for p in norm.split() if p]
     if not parts:
         return "concept"
-    if len(parts) > 1 and parts[0] == "event":
-        parts = parts[1:]
-    return "_".join(parts) if parts else "concept"
+    return "_".join(parts)
 
 
 def check_facts(ast: Any) -> tuple[list[str], list[str]]:
