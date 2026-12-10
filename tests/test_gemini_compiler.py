@@ -1,7 +1,7 @@
 """Tests for the Gemini compiler orchestration (offline; scripted fake model).
 
-Covers D16-D21: caching, single-flight, chunking, retry-with-feedback, model
-fallback, hedging, compile budgets, late patching and the verifier override.
+Covers caching, single-flight, chunking, retry-with-feedback, model fallback,
+hedging, hard compile budgets, deterministic fallback and verifier overrides.
 """
 
 from __future__ import annotations
@@ -14,12 +14,14 @@ from typing import Any
 
 import pytest
 
+from nightwatch.compiler import _night0_cache_seed
 from nightwatch.compiler.gemini import GeminiError, GeminiResult
 from nightwatch.compiler.gemini_compiler import (
     MAX_RULES_PER_CHUNK,
     GeminiCompiler,
     cache_key,
 )
+from nightwatch.compiler.handwritten import _NIGHT0_TEXT_R1_ATO_02
 from nightwatch.rules.ast import AnyCondition, LeafCondition
 
 # ---------------------------------------------------------------------------
@@ -182,8 +184,42 @@ async def test_cache_is_persisted_and_reloaded(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_no_cache_bypasses_reads_and_writes(tmp_path: Path) -> None:
+    cache = tmp_path / "cache.jsonl"
+    first = _compiler(FakeClient([_model_json(R1_AST)]), tmp_path, cache_path=cache)
+    await first.compile_ruleset(_raw([{"id": "R-ATO-02", "text": R1_TEXT}]))
+    original = cache.read_text(encoding="utf-8")
+
+    client = FakeClient([_model_json(R1_AST), _model_json(R1_AST)])
+    bypass = _compiler(client, tmp_path, cache_path=cache, use_cache=False)
+    raw = _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
+    await bypass.compile_ruleset(raw)
+    await bypass.compile_ruleset(raw)
+    assert len(client.calls) == 2
+    assert cache.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.anyio
+async def test_night0_seed_is_persisted_and_reused(tmp_path: Path) -> None:
+    cache = tmp_path / "cache.jsonl"
+    compiler = _compiler(FakeClient([]), tmp_path, cache_path=cache)
+    seed = _night0_cache_seed()
+    assert cache_key(_NIGHT0_TEXT_R1_ATO_02) in seed
+    compiler.seed_cache(seed)
+    assert cache.exists()
+
+    client = FakeClient([])
+    fresh = _compiler(client, tmp_path, cache_path=cache)
+    ruleset = await fresh.compile_ruleset(
+        _raw([{"id": "R-ATO-02", "text": _NIGHT0_TEXT_R1_ATO_02}])
+    )
+    assert not client.calls
+    assert ruleset.rules[0].then.decision == "DECLINE"
+
+
+@pytest.mark.anyio
 async def test_unverified_results_are_not_cached(tmp_path: Path) -> None:
-    """A candidate whose numbers contradict the text is rejected, not cached."""
+    """A bad model candidate is replaced by the exact fallback, never cached."""
     # The text says 50000; the AST says 1. check_numbers reports that as an error.
     broken = {
         "id": "R-1",
@@ -191,14 +227,13 @@ async def test_unverified_results_are_not_cached(tmp_path: Path) -> None:
         "then": {"decision": "APPROVE", "reason": "NONE", "freeze": False},
         "stop": False,
     }
-    text = "If the amount is 50000 Taka or more, approve it with no fraud reason."
+    text = R1_TEXT
     client = FakeClient([_model_json(broken), _model_json(broken)])
     compiler = _compiler(client, tmp_path)
 
     ruleset = await compiler.compile_ruleset(_raw([{"id": "R-1", "text": text}]))
-    # The rule stays a never-matching placeholder.
-    assert isinstance(ruleset.rules[0].when, AnyCondition)
-    assert ruleset.rules[0].when.any == []
+    assert ruleset.rules[0].then.decision == "DECLINE"
+    assert compiler.stats.pattern_fallbacks == 1
     cache = tmp_path / "cache.jsonl"
     assert not cache.exists() or cache.read_text(encoding="utf-8").strip() == ""
 
@@ -337,12 +372,12 @@ async def test_hedge_path_uses_the_second_model(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Budgets, placeholders and late patching
+# Budgets, placeholders and deterministic fallback
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.anyio
-async def test_budget_expiry_yields_a_placeholder_and_a_late_patch(tmp_path: Path) -> None:
+async def test_budget_expiry_uses_pattern_fallback_without_late_patch(tmp_path: Path) -> None:
     client = FakeClient([_model_json(R1_AST)], delay_s=0.3)
     compiler = _compiler(client, tmp_path)
 
@@ -350,46 +385,99 @@ async def test_budget_expiry_yields_a_placeholder_and_a_late_patch(tmp_path: Pat
     ruleset = await compiler.compile_ruleset(
         _raw([{"id": "R-ATO-02", "text": R1_TEXT}]),
         on_late=lambda rid, compiled: patches.append((rid, compiled)),
-        budget_s=0.05,
+        budget_s=0.2,
     )
-    # The budget expired: the rule is a placeholder for now.
-    assert isinstance(ruleset.rules[0].when, AnyCondition)
-    assert ruleset.rules[0].when.any == []
-
-    # The compile keeps running in the background and patches later.
     await asyncio.sleep(0.5)
-    assert len(patches) == 1
-    assert patches[0][0] == "R-ATO-02"
-    assert patches[0][1]["then"]["decision"] == "DECLINE"
-    assert compiler.stats.late_patches == 1
+    assert ruleset.rules[0].then.decision == "DECLINE"
+    assert compiler.stats.pattern_fallbacks == 1
+    assert patches == []
+    assert compiler.stats.late_patches == 0
 
 
 @pytest.mark.anyio
-async def test_late_patch_is_applied_exactly_once(tmp_path: Path) -> None:
-    client = FakeClient([_model_json(R1_AST)], delay_s=0.25)
+async def test_timeout_does_not_leave_provider_work_running(tmp_path: Path) -> None:
+    client = FakeClient([_model_json(R1_AST)], delay_s=0.4)
     compiler = _compiler(client, tmp_path)
 
     patches: list[str] = []
     await compiler.compile_ruleset(
         _raw([{"id": "R-ATO-02", "text": R1_TEXT}]),
         on_late=lambda rid, compiled: patches.append(rid),
-        budget_s=0.05,
+        budget_s=0.2,
     )
-    await asyncio.sleep(0.6)
-    assert patches == ["R-ATO-02"]
+    await asyncio.sleep(0.3)
+    assert patches == []
+    assert compiler.stats.late_patches == 0
 
 
 @pytest.mark.anyio
-async def test_no_late_patch_without_a_callback(tmp_path: Path) -> None:
-    client = FakeClient([_model_json(R1_AST)], delay_s=0.25)
+async def test_429_and_503_fail_over_to_pattern_fallback_once(tmp_path: Path) -> None:
+    for status in (429, 503):
+        client = FakeClient(
+            [GeminiError(f"HTTP {status}", status=status)],
+            models=["model-a", "model-b"],
+        )
+        compiler = _compiler(client, tmp_path / str(status))
+        ruleset = await compiler.compile_ruleset(
+            _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
+        )
+        assert len(client.calls) == 1
+        assert ruleset.rules[0].then.decision == "DECLINE"
+        assert compiler.stats.pattern_fallbacks == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_quota_error_during_model_hedge_does_not_retry(
+    tmp_path: Path, status: int
+) -> None:
+    bad = {
+        **R1_AST,
+        "when": {"all": [{"fact": "event.amount", "op": "gte", "value": 1}]},
+    }
+    client = FakeClient(
+        [_model_json(bad), GeminiError(f"HTTP {status}", status=status)],
+        models=["model-a", "model-b"],
+    )
+    compiler = _compiler(client, tmp_path, hedge_after_s=1.0)
+    ruleset = await compiler.compile_ruleset(
+        _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
+    )
+    assert [call["model"] for call in client.calls] == ["model-a", "model-b"]
+    assert ruleset.rules[0].then.decision == "DECLINE"
+    assert compiler.stats.retries == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_quota_error_from_next_model_does_not_retry(
+    tmp_path: Path, status: int
+) -> None:
+    client = FakeClient(
+        [
+            GeminiError("ordinary provider error", status=500),
+            GeminiError(f"HTTP {status}", status=status),
+        ],
+        models=["model-a", "model-b"],
+    )
     compiler = _compiler(client, tmp_path)
     ruleset = await compiler.compile_ruleset(
-        _raw([{"id": "R-ATO-02", "text": R1_TEXT}]), budget_s=0.05
+        _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
     )
-    assert isinstance(ruleset.rules[0].when, AnyCondition)
-    assert ruleset.rules[0].when.any == []
-    await asyncio.sleep(0.4)
-    assert compiler.stats.late_patches == 0
+    assert [call["model"] for call in client.calls] == ["model-a", "model-b"]
+    assert ruleset.rules[0].then.decision == "DECLINE"
+    assert compiler.stats.retries == 0
+
+
+@pytest.mark.anyio
+async def test_zero_budget_falls_back_without_model_call(tmp_path: Path) -> None:
+    client = FakeClient([_model_json(R1_AST)])
+    compiler = _compiler(client, tmp_path)
+    ruleset = await compiler.compile_ruleset(
+        _raw([{"id": "R-ATO-02", "text": R1_TEXT}]), budget_s=0
+    )
+    assert ruleset.rules[0].then.decision == "DECLINE"
+    assert not client.calls
 
 
 # ---------------------------------------------------------------------------
@@ -493,7 +581,7 @@ async def test_disabled_rules_are_not_compiled(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_missing_api_key_degrades_to_placeholders(tmp_path: Path) -> None:
+async def test_missing_api_key_uses_deterministic_fallback(tmp_path: Path) -> None:
     client = FakeClient([_model_json(R1_AST)])
     client.api_key = ""
     compiler = _compiler(client, tmp_path)
@@ -501,8 +589,7 @@ async def test_missing_api_key_degrades_to_placeholders(tmp_path: Path) -> None:
     ruleset = await compiler.compile_ruleset(
         _raw([{"id": "R-ATO-02", "text": R1_TEXT}])
     )
-    assert isinstance(ruleset.rules[0].when, AnyCondition)
-    assert ruleset.rules[0].when.any == []
+    assert ruleset.rules[0].then.decision == "DECLINE"
     assert len(client.calls) == 0
 
 
@@ -560,8 +647,10 @@ async def test_the_pattern_fallback_is_never_cached(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_a_text_the_parser_cannot_read_stays_a_placeholder(tmp_path: Path) -> None:
-    """An unknown concept is not guessed at - the rule never fires."""
+async def test_undefined_window_compiles_to_unknown_fact_not_placeholder(
+    tmp_path: Path,
+) -> None:
+    """The unsupported window stays missing and never maps to a nearby feature."""
     client = FakeClient([GeminiError("model exploded", status=500)])
     compiler = _compiler(client, tmp_path)
 
@@ -570,9 +659,10 @@ async def test_a_text_the_parser_cannot_read_stays_a_placeholder(tmp_path: Path)
         "is 2 or more, decline it as an account takeover and keep checking the rest."
     )
     ruleset = await compiler.compile_ruleset(_raw([{"id": "R-1", "text": text}]))
-    assert isinstance(ruleset.rules[0].when, AnyCondition)
-    assert ruleset.rules[0].when.any == []
-    assert compiler.stats.pattern_fallbacks == 0
+    leaf = ruleset.rules[0].when.all[0]
+    assert isinstance(leaf, LeafCondition)
+    assert leaf.fact == "unknown.failed_logins_90m"
+    assert compiler.stats.pattern_fallbacks == 1
 
 
 @pytest.mark.anyio

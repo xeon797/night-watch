@@ -143,6 +143,36 @@ def test_parse_outcome_freeze_absent_is_false() -> None:
     assert parsed.freeze is False
 
 
+def test_parse_outcome_explicit_freeze_negation_and_conflict() -> None:
+    no_freeze = parse_outcome(
+        "Decline it as card testing, do not freeze the account, and keep checking the rest."
+    )
+    assert no_freeze.freeze is False
+    assert "freeze" not in no_freeze.ambiguous_fields
+
+    conflict = parse_outcome(
+        "Decline it as card testing, freeze the account, but never freeze the account, "
+        "and keep checking the rest."
+    )
+    assert conflict.freeze is False
+    assert "freeze" in conflict.ambiguous_fields
+
+
+def test_parse_outcome_stop_clause_is_case_insensitive() -> None:
+    parsed = parse_outcome("DECLINE IT AS CARD TESTING, DO NOT CHECK ANY FURTHER RULES.")
+    assert parsed.stop is True
+
+
+def test_parse_outcome_recognizes_explicit_reason_family_variants() -> None:
+    parsed = parse_outcome(
+        "Decline it because of card testing, freeze the account, and stop checking further rules."
+    )
+    assert parsed.decision == "DECLINE"
+    assert parsed.reason == "CARD_TESTING"
+    assert parsed.freeze is True
+    assert parsed.stop is True
+
+
 # ---------------------------------------------------------------------------
 # apply_outcome_override
 # ---------------------------------------------------------------------------
@@ -201,6 +231,7 @@ def test_apply_outcome_override_clears_spurious_freeze() -> None:
 def test_extract_numbers_ignores_identifiers() -> None:
     assert extract_numbers("the amount is 50000 Taka in 10 minutes") == [50000, 10]
     assert extract_numbers("f.out_count_10m") == []
+    assert extract_numbers('the memo is exactly "7000"') == []
 
 
 def test_extract_numbers_negative() -> None:
@@ -230,6 +261,13 @@ def test_check_numbers_reports_unmatched() -> None:
     assert "50000" in errors[0]
 
 
+def test_check_numbers_does_not_treat_quoted_digits_as_thresholds() -> None:
+    ast = {
+        "when": {"all": [{"fact": "event.memo", "op": "eq", "value": "7000"}]}
+    }
+    assert check_numbers('the memo is exactly "7000"', ast) == []
+
+
 # ---------------------------------------------------------------------------
 # check_quoted
 # ---------------------------------------------------------------------------
@@ -254,6 +292,18 @@ def test_check_quoted_rejects_invented_string() -> None:
     ast = {"when": {"all": [{"fact": "event.memo", "op": "eq", "value": "Invisible"}]}}
     errors = check_quoted("the memo is exactly \"Cash\"", ast)
     assert any("Invisible" in e for e in errors)
+
+
+def test_check_quoted_uses_nfc_and_lowercase_for_contains_any() -> None:
+    text = 'the memo contains any of these, ignoring case: "Café"'
+    ast = {
+        "when": {
+            "all": [
+                {"fact": "event.memo", "op": "contains_any", "value": ["CAFE\u0301"]}
+            ]
+        }
+    }
+    assert check_quoted(text, ast) == []
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +389,28 @@ def test_check_types_requires_strings_for_contains_any() -> None:
     ast = {"when": {"all": [{"fact": "event.memo", "op": "contains_any", "value": [1, 2]}]}}
     errors = check_types(ast, "the memo contains any of these, ignoring case: 1, 2")
     assert any("list of strings" in e for e in errors)
+
+
+def test_check_types_enforces_contains_any_string_fact() -> None:
+    ast = {
+        "when": {
+            "all": [
+                {"fact": "event.amount", "op": "contains_any", "value": ["50"]}
+            ]
+        }
+    }
+    assert any("string fact" in e for e in check_types(ast, "the amount contains 50"))
+
+
+def test_check_types_checks_list_element_types() -> None:
+    ast = {
+        "when": {
+            "all": [
+                {"fact": "event.amount", "op": "in", "value": ["7000"]}
+            ]
+        }
+    }
+    assert any("holds a number" in e for e in check_types(ast, "the amount is one of 7000"))
 
 
 def test_check_types_ignores_unknown_facts() -> None:

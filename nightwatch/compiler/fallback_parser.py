@@ -285,6 +285,12 @@ SUBJECT_PHRASES: dict[str, tuple[str, ...]] = {
         ("the largest amount among the earlier card payments of the same card in the 30 minutes "
         "before this one"),
     ),
+    "f.card_max_120m": (
+        (
+            "the largest card payment amount of the same card in the 120 minutes before this one, "
+            "counting this one too"
+        ),
+    ),
     "f.dev_fail_30m": (
         "the number of earlier failed logins on the same device in the 30 minutes before this one",
     ),
@@ -304,6 +310,8 @@ SUBJECT_PHRASES: dict[str, tuple[str, ...]] = {
     "f.senders_15m": (
         ("the number of different accounts that sent to this payee in the 15 minutes before this "
         "one"),
+        ("the number of different accounts that sent money to the same payee account in the "
+        "15 minutes before this one, counting this one too"),
     ),
     "f.senders_to_cp_60m": (
         "the number of different accounts that sent to this payee in the 60 minutes before this one",
@@ -539,6 +547,13 @@ def _feature_window(fact: str) -> int | None:
     return int(m.group(1))
 
 
+_FAILED_LOGIN_WINDOW_RE = re.compile(
+    r"^the number of failed logins of the same customer in the "
+    r"(?P<window>\d+) minutes before this one (?P<predicate>.+)$",
+    flags=re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedLeaf:
     """One leaf the pattern parser understood."""
@@ -597,6 +612,17 @@ class PatternParser:
             leaf = self._parse_predicate(fact, rest)
             if leaf is not None:
                 return leaf
+        unsupported_window = _FAILED_LOGIN_WINDOW_RE.match(text)
+        if unsupported_window is not None:
+            window = int(unsupported_window.group("window"))
+            fact = f"f.failed_logins_{window}m"
+            if fact not in KEYWORD_SET:
+                # RL §1.6 item 5 / D21: keep the spoken window exact as an
+                # unknown, always-missing fact rather than choosing a nearby feature.
+                unknown_fact = f"unknown.failed_logins_{window}m"
+                return self._parse_predicate(
+                    unknown_fact, unsupported_window.group("predicate")
+                )
         return None
 
     def _parse_verb_predicate(self, fact: str, rest: str) -> ParsedLeaf | None:
@@ -714,6 +740,25 @@ class PatternParser:
         if rest in ("is missing or null", "is missing", "is null"):
             return ParsedLeaf(fact, "is_missing", None)
 
+        # RL §1.7 list search is spoken without an "is" before "contains".
+        contains_any = re.match(
+            r"^contains any of these, ignoring case:\s*(.*)$", rest
+        )
+        if contains_any is not None:
+            if not contains_any.group(1).strip():
+                return None
+            raw_items = _split_list(contains_any.group(1))
+            if any(not item for item in raw_items):
+                return None
+            items = [
+                item[1:-1] if len(item) >= 2 and item[0] == item[-1] == '"' else item
+                for item in raw_items
+            ]
+            return ParsedLeaf(fact, "contains_any", items)
+
+        if rest == "contains any of an empty list of strings, which is never true":
+            return ParsedLeaf(fact, "contains_any", [])
+
         # "is true" / "is false"
         if rest in ("is true", "is true."):
             return ParsedLeaf(fact, "eq", True)
@@ -762,15 +807,17 @@ class PatternParser:
             operand = m.group(1).strip()
 
         # "is one of these: a, b, c"
-        m = re.match(r"^one of these:\s*(.+)$", operand)
+        if operand == "one of an empty list of values, which is never true":
+            return ParsedLeaf(fact, "in", [])
+        m = re.match(r"^one of these:\s*(.*)$", operand)
         if m:
             items = [self._parse_value(fact, part) for part in _split_list(m.group(1))]
-            if any(v is _NO_VALUE for v in items):
+            if not items or any(v is _NO_VALUE for v in items):
                 return None
             return ParsedLeaf(fact, "in", list(items))
 
         # "is none of these: a, b, c"
-        m = re.match(r"^none of these:\s*(.+)$", operand)
+        m = re.match(r"^none of these:\s*(.*)$", operand)
         if m:
             items = [self._parse_value(fact, part) for part in _split_list(m.group(1))]
             if any(v is _NO_VALUE for v in items):
@@ -950,6 +997,8 @@ def _leaf_to_dict(leaf: ParsedLeaf) -> dict[str, Any]:
 
 def _split_list(text: str) -> list[str]:
     """Split "a, b, c" into its parts, respecting quotes."""
+    if not text.strip():
+        return []
     parts: list[str] = []
     current: list[str] = []
     in_quote = False
@@ -966,7 +1015,7 @@ def _split_list(text: str) -> list[str]:
     tail = "".join(current).strip()
     if tail:
         parts.append(tail)
-    return [p for p in parts if p]
+    return parts
 
 
 #: Conjunctions the desk really uses, strongest first. "on top of both of
@@ -1046,10 +1095,18 @@ def _split_clauses(text: str) -> list[str]:
 
 
 def _split_commas(part: str) -> list[str]:
-    """Split one part on commas that separate conditions.
+    """Split commas between conditions, preserving value lists (RL §1.7).
 
-    A comma inside brackets or quotes does not separate anything.
+    A comma inside brackets, quotes, or a spoken value list does not separate
+    conditions.
     """
+    if re.search(
+        r"\bcontains any of these\b|\b(?:one|none) of (?:these|an empty list)\b"
+        r"|\bcounting this one too\b",
+        part,
+        flags=re.IGNORECASE,
+    ):
+        return [part.strip()]
     out: list[str] = []
     current: list[str] = []
     depth = 0
@@ -1251,7 +1308,7 @@ _SPOKEN_ENUMS: dict[str, dict[str, str]] = {}
 
 
 def _enum_value(fact: str, operand: str) -> str | None:
-    """Map a plain-word enum value onto its published code.
+    """Map a plain-word enum value onto its published code (RL §2).
 
     The desk's own wording comes first (the speaker's table), then this
     module's shorter table.
@@ -1263,7 +1320,7 @@ def _enum_value(fact: str, operand: str) -> str | None:
     if spoken is None:
         return None
     for code, phrase in spoken.items():
-        if operand == phrase or operand == code.lower():
+        if operand == _norm(phrase) or operand == code.lower():
             return code
     return None
 

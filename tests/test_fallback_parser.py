@@ -116,18 +116,19 @@ def test_the_outcome_is_read_from_the_text() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_an_unknown_window_is_refused() -> None:
-    """A 90-minute failed-login window is not a published keyword.
-
-    The nearest published feature is `f.failed_logins_60m`. Compiling the
-    90-minute text onto the 60-minute feature would silently widen or
-    narrow the rule, so the parser refuses (D21).
-    """
+def test_an_unknown_window_becomes_an_unknown_fact() -> None:
+    """Keep the exact undefined window instead of approximating it (D21)."""
     text = (
         "If the number of failed logins of the same customer in the 90 minutes before this "
         "one is 2 or more, decline it as an account takeover and keep checking the rest."
     )
-    assert parse_rule("R-1", text) is None
+    out = parse_rule("R-1", text)
+    assert out is not None
+    assert out["when"]["all"][0] == {
+        "fact": "unknown.failed_logins_90m",
+        "op": "gte",
+        "value": 2,
+    }
 
 
 def test_a_window_that_does_not_match_the_feature_is_refused() -> None:
@@ -174,12 +175,14 @@ def test_an_unparseable_clause_makes_the_whole_rule_unparseable() -> None:
     assert parse_rule("R-1", text) is None
 
 
-def test_the_unknown_concept_decoy_is_never_compiled() -> None:
-    """The adversarial unknown-window item must stay uncompilable."""
+def test_the_unknown_concept_decoy_keeps_its_exact_unknown_fact() -> None:
+    """The adversarial unknown window must never map to a nearby keyword."""
     decoys = [i for i in GOLD if "unknown concept" in i.get("note", "")]
     assert decoys, "the gold set must hold the unknown-concept decoy"
     for item in decoys:
-        assert parse_rule("R-ADV-15", item["text"]) is None
+        out = parse_rule("R-ADV-15", item["text"])
+        assert out is not None
+        assert out["when"]["all"][0]["fact"] == "unknown.failed_logins_90m"
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +278,56 @@ def test_a_boolean_is_read_as_a_boolean() -> None:
     assert leaf["value"] is True
 
 
+def test_contains_any_phrase_without_is_is_compiled() -> None:
+    text = (
+        'If the memo contains any of these, ignoring case: "Café", "FOO", decline it as '
+        "card testing and keep checking the rest."
+    )
+    out = parse_rule("R-1", text)
+    assert out is not None
+    leaf = out["when"]["all"][0]
+    assert leaf == {
+        "fact": "event.memo",
+        "op": "contains_any",
+        "value": ["Café", "FOO"],
+    }
+
+
+def test_missing_or_null_phrase_is_compiled() -> None:
+    text = (
+        "If the memo is missing or null, decline it as card testing and keep checking the rest."
+    )
+    out = parse_rule("R-1", text)
+    assert out is not None
+    assert out["when"]["all"][0] == {
+        "fact": "event.memo",
+        "op": "is_missing",
+        "value": None,
+    }
+
+
+def test_explicit_empty_in_list_is_compiled_without_inference() -> None:
+    text = (
+        "If the amount of this event is one of an empty list of values, which is never true, "
+        "decline it as card testing and keep checking the rest."
+    )
+    out = parse_rule("R-1", text)
+    assert out is not None
+    assert out["when"]["all"][0] == {
+        "fact": "event.amount",
+        "op": "in",
+        "value": [],
+    }
+
+
+def test_incomplete_contains_any_list_is_refused() -> None:
+    text = (
+        "If the memo contains any of these, ignoring case:, decline it as card testing and "
+        "keep checking the rest."
+    )
+    assert parse_rule("R-1", text) is None
+
+
 # ---------------------------------------------------------------------------
 # Grouping
 # ---------------------------------------------------------------------------
@@ -321,7 +374,7 @@ def test_the_parser_never_invents_a_fact() -> None:
         if out is None:
             continue
         for fact in _facts_of(out["when"]):
-            assert fact in KEYWORD_SET, (fact, item["note"])
+            assert fact in KEYWORD_SET or fact.startswith("unknown."), (fact, item["note"])
 
 
 def test_every_compiled_gold_item_is_exactly_right() -> None:

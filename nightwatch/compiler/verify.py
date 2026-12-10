@@ -39,12 +39,18 @@ _DECISION_PATTERNS: list[tuple[str, str]] = [
 
 #: reason phrase -> reason code
 _REASON_PATTERNS: list[tuple[str, str]] = [
-    (r"\bas\s+an?\s+account\s+takeover\b", "ACCOUNT_TAKEOVER"),
-    (r"\bas\s+mule\s+activity\b", "MULE_ACTIVITY"),
-    (r"\bas\s+a\s+social\s+engineering\s+scam\b", "SOCIAL_ENGINEERING_SCAM"),
-    (r"\bas\s+card\s+testing\b", "CARD_TESTING"),
-    (r"\bas\s+a?\s*dormant\s+reactivation\b", "DORMANT_REACTIVATION"),
-    (r"\bwith\s+no\s+fraud\s+reason\b", "NONE"),
+    (r"\b(?:as|for|due to|because of)\s+(?:an?\s+)?account\s+takeover\b", "ACCOUNT_TAKEOVER"),
+    (r"\b(?:as|for|due to|because of)\s+mule\s+activity\b", "MULE_ACTIVITY"),
+    (
+        r"\b(?:as|for|due to|because of)\s+a\s+social\s+engineering\s+scam\b",
+        "SOCIAL_ENGINEERING_SCAM",
+    ),
+    (r"\b(?:as|for|due to|because of)\s+card\s+testing\b", "CARD_TESTING"),
+    (
+        r"\b(?:as|for|due to|because of)\s+a?\s*dormant\s+reactivation\b",
+        "DORMANT_REACTIVATION",
+    ),
+    (r"\b(?:with\s+)?no\s+fraud\s+reason\b", "NONE"),
 ]
 
 #: The desk may start a sentence with the decision word ("Decline it as ...").
@@ -56,7 +62,11 @@ _OUTCOME_PATTERNS_CI: list[tuple[str, str]] = [
 ]
 
 _FREEZE_PATTERN = r"\bfreeze\s+the\s+account\b"
-_STOP_TRUE_PATTERN = r"\bdo\s*n[’']?t\s+check\s+any\s+further\s+rules\b"
+_FREEZE_FALSE_PATTERN = r"\b(?:do\s+not|don'?t|never)\s+freeze\s+the\s+account\b"
+_STOP_TRUE_PATTERN = (
+    r"\b(?:do\s*n[’']?t|do\s+not)\s+check\s+any\s+further\s+rules\b"
+    r"|\bstop\s+checking\s+(?:any\s+)?further\s+rules\b"
+)
 _STOP_FALSE_PATTERN = r"\bkeep\s+checking\s+the\s+rest\b"
 
 #: Typographic apostrophes normalised away before matching.
@@ -123,13 +133,17 @@ def parse_outcome(text: str) -> OutcomeParse:
     decision, dec_amb = _unique_matches(norm, _DECISION_PATTERNS)
     reason, reason_amb = _unique_matches(norm, _REASON_PATTERNS)
 
-    # freeze is a boolean flag: present => True, absent => False. It can only
-    # be ambiguous if the text contradicts itself, which is impossible for a
-    # flag, so it is simply "was the phrase present".
-    freeze = bool(re.search(_FREEZE_PATTERN, norm))
+    # RL §1.7: an explicit freeze clause is true; explicit negation is false.
+    # Remove negated phrases before checking the positive phrase so "do not
+    # freeze the account" cannot be mistaken for a freeze instruction.
+    freeze_false = bool(re.search(_FREEZE_FALSE_PATTERN, norm, re.IGNORECASE))
+    positive_text = re.sub(_FREEZE_FALSE_PATTERN, "", norm, flags=re.IGNORECASE)
+    freeze_true = bool(re.search(_FREEZE_PATTERN, positive_text, re.IGNORECASE))
+    freeze_amb = freeze_true and freeze_false
+    freeze = freeze_true and not freeze_false
 
-    stop_true = bool(re.search(_STOP_TRUE_PATTERN, norm))
-    stop_false = bool(re.search(_STOP_FALSE_PATTERN, norm))
+    stop_true = bool(re.search(_STOP_TRUE_PATTERN, norm, re.IGNORECASE))
+    stop_false = bool(re.search(_STOP_FALSE_PATTERN, norm, re.IGNORECASE))
     stop: bool | None = None
     stop_amb = False
     if stop_true and stop_false:
@@ -146,6 +160,8 @@ def parse_outcome(text: str) -> OutcomeParse:
         ambiguous_fields.add("reason")
     if stop_amb:
         ambiguous_fields.add("stop")
+    if freeze_amb:
+        ambiguous_fields.add("freeze")
 
     return OutcomeParse(
         decision=decision,
@@ -172,7 +188,9 @@ _EMBEDDED_NUMBER_RE = re.compile(r"-?\d+")
 def extract_numbers(text: str) -> list[int]:
     """Return every standalone integer literal in the text, in order."""
     out: list[int] = []
-    for m in _NUMBER_RE.finditer(_normalize_apostrophes(text)):
+    # RL §1.7: digits inside quoted open text are string data, not thresholds.
+    unquoted = _QUOTED_RE.sub("", _normalize_apostrophes(text))
+    for m in _NUMBER_RE.finditer(unquoted):
         try:
             out.append(int(m.group(0)))
         except ValueError:  # pragma: no cover - regex guarantees digits
@@ -292,14 +310,22 @@ def check_quoted(text: str, ast: Any) -> list[str]:
     quoted = extract_quoted(text)
     ast_values = _ast_values(ast)
     ast_strings = [v for v in ast_values if isinstance(v, str)]
+    quoted_normalized = {unicodedata.normalize("NFC", q).lower() for q in quoted}
+    contains_any_values = _contains_any_values(ast)
 
     errors: list[str] = []
     for q in dict.fromkeys(quoted):
-        if q not in ast_strings:
+        normalized = unicodedata.normalize("NFC", q).lower()
+        if q not in ast_strings and normalized not in contains_any_values:
             errors.append(f'the quoted text "{q}" does not appear as a value in the compiled rule')
 
     for s in ast_strings:
         if s in quoted:
+            continue
+        if (
+            unicodedata.normalize("NFC", s).lower() in quoted_normalized
+            and unicodedata.normalize("NFC", s).lower() in contains_any_values
+        ):
             continue
         if s in _ENUM_STRING_VALUES:
             continue
@@ -308,6 +334,33 @@ def check_quoted(text: str, ast: Any) -> list[str]:
             "nor a published enum value"
         )
     return errors
+
+
+def _contains_any_values(ast: Any) -> set[str]:
+    """Collect normalized values from `contains_any` leaves (RL §1.7)."""
+    out: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("op") == "contains_any" and isinstance(node.get("value"), list):
+            out.update(
+                unicodedata.normalize("NFC", value).lower()
+                for value in node["value"]
+                if isinstance(value, str)
+            )
+            return
+        if "when" in node:
+            walk(node["when"])
+        for key in ("all", "any"):
+            if isinstance(node.get(key), list):
+                for child in node[key]:
+                    walk(child)
+        if "not" in node:
+            walk(node["not"])
+
+    walk(ast)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -432,13 +485,6 @@ def check_facts(ast: Any) -> tuple[list[str], list[str]]:
 # Type checking
 # ---------------------------------------------------------------------------
 
-#: Phrases that explicitly name a mismatching value type (RL §1.7 "Types").
-_TYPE_PHRASE_RE = re.compile(
-    r"\bthe\s+number\b|\bthe\s+string\b|\bis\s+true\b|\bis\s+false\b|\bis\s+null\b",
-    re.IGNORECASE,
-)
-
-
 def _value_type_name(value: Any) -> str:
     if isinstance(value, bool):
         return "bool"
@@ -453,6 +499,53 @@ def _value_type_name(value: Any) -> str:
     return "any"
 
 
+def _text_explicitly_names_type(text: str, value: Any) -> bool:
+    """Match an explicitly spoken value type to this exact value (RL §1.7)."""
+    if isinstance(value, bool):
+        phrase = "true" if value else "false"
+        return bool(
+            re.search(rf"\bthe\s+boolean\s+{phrase}\b", text, re.IGNORECASE)
+        )
+    if isinstance(value, int):
+        return bool(
+            re.search(
+                rf"\bthe\s+number\s+{re.escape(str(value))}\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
+    if isinstance(value, str):
+        return value in extract_quoted(text)
+    return False
+
+
+def _type_mismatch_error(fact: str, declared: str, value: Any, text: str) -> str | None:
+    if _text_explicitly_names_type(text, value):
+        return None
+    actual = _value_type_name(value)
+    if declared == "int" and actual == "str":
+        return (
+            f"fact {fact!r} holds a number but the value is a string; "
+            'say \'the string "7000"\' in the text if that is intended'
+        )
+    if declared == "str" and actual == "int":
+        return (
+            f"fact {fact!r} holds text but the value is a number; "
+            "say 'the number 1' in the text if that is intended"
+        )
+    if declared == "bool" and actual in ("int", "str"):
+        return (
+            f"fact {fact!r} holds true/false but the value is {actual}; "
+            "a boolean is never a number"
+        )
+    if declared == "int" and actual == "bool":
+        return (
+            f"fact {fact!r} holds a number but the value is a boolean; "
+            "a boolean is never a number"
+        )
+    return None
+
+
 def check_types(ast: Any, text: str) -> list[str]:
     """Report leaves whose value type does not match the fact's declared type.
 
@@ -460,8 +553,6 @@ def check_types(ast: Any, text: str) -> list[str]:
     type ("the number 1", 'the string "7000"', "true", "false", "null").
     """
     errors: list[str] = []
-    explicitly_typed = bool(_TYPE_PHRASE_RE.search(text))
-
     def walk(node: Any) -> None:
         if not isinstance(node, dict):
             return
@@ -485,6 +576,11 @@ def check_types(ast: Any, text: str) -> list[str]:
                     errors.append(
                         f"operator {op!r} needs a list value, got {_value_type_name(value)}"
                     )
+                else:
+                    for item in value:
+                        mismatch = _type_mismatch_error(fact, declared, item, text)
+                        if mismatch:
+                            errors.append(mismatch)
             elif op == "contains_any":
                 if not isinstance(value, list):
                     errors.append(
@@ -493,33 +589,15 @@ def check_types(ast: Any, text: str) -> list[str]:
                     )
                 elif not all(isinstance(v, str) for v in value):
                     errors.append("operator 'contains_any' needs a list of strings")
+                if declared != "str":
+                    errors.append("operator 'contains_any' needs a string fact")
             elif op == "is_missing":
                 if value is not None:
                     errors.append("operator 'is_missing' must have a null value")
             elif op in ("eq", "neq"):
-                if explicitly_typed:
-                    return
-                actual = _value_type_name(value)
-                if declared == "int" and actual == "str":
-                    errors.append(
-                        f"fact {fact!r} holds a number but the value is a string; "
-                        'say \'the string "7000"\' in the text if that is intended'
-                    )
-                elif declared == "str" and actual == "int":
-                    errors.append(
-                        f"fact {fact!r} holds text but the value is a number; "
-                        "say 'the number 1' in the text if that is intended"
-                    )
-                elif declared == "bool" and actual in ("int", "str"):
-                    errors.append(
-                        f"fact {fact!r} holds true/false but the value is {actual}; "
-                        "a boolean is never a number"
-                    )
-                elif declared == "int" and actual == "bool":
-                    errors.append(
-                        f"fact {fact!r} holds a number but the value is a boolean; "
-                        "a boolean is never a number"
-                    )
+                mismatch = _type_mismatch_error(fact, declared, value, text)
+                if mismatch:
+                    errors.append(mismatch)
             return
         if "when" in node:
             walk(node["when"])
@@ -640,13 +718,13 @@ def apply_outcome_override(
             )
         then["reason"] = outcome.reason
 
-    if outcome.freeze:
-        if then.get("freeze") is not True:
-            notes.append("outcome freeze overridden to true (text says 'freeze the account')")
-        then["freeze"] = True
-    elif then.get("freeze") is True:
-        notes.append("outcome freeze overridden to false (text does not say 'freeze the account')")
-        then["freeze"] = False
+    if "freeze" not in outcome.ambiguous_fields:
+        if then.get("freeze") != outcome.freeze:
+            notes.append(
+                f"outcome freeze overridden: model said {then.get('freeze')!r}, "
+                f"text says {outcome.freeze!r}"
+            )
+        then["freeze"] = outcome.freeze
 
     if outcome.stop is not None and "stop" not in outcome.ambiguous_fields:
         if out.get("stop") != outcome.stop:
