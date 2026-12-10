@@ -25,7 +25,7 @@ def test_decide_non_object_json() -> None:
     assert resp.json() == {"error": "MALFORMED_JSON"}
 
 
-def test_decide_placeholder_ack() -> None:
+def test_decide_missing_field() -> None:
     resp = client.post("/decide", json={"session_id": "S-1", "seq": 1})
-    assert resp.status_code == 200
-    assert resp.json()["decision"] == "ACK"
+    assert resp.status_code == 400
+    assert resp.json() == {"error": "MISSING_FIELD"}
